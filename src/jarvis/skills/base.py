@@ -6,17 +6,36 @@ A skill is a small class with:
     model, and used to validate whatever arguments the model actually sends), and
   * `run()` — the async function that does the work and returns text for the model.
 
+Every skill receives a `SkillContext` with shared resources (database, HTTP client, clock,
+settings), so skills never create their own connections and tests can pass fakes.
+
 Small local models sometimes send wrong or missing arguments, so validating with
 pydantic before running anything is important: on failure we send the validation error
 back to the model so it can correct itself instead of the skill crashing.
 """
 
 from abc import ABC, abstractmethod
-from typing import Any, ClassVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, ClassVar
 
+import httpx
 from pydantic import BaseModel, ConfigDict
 
+from jarvis.clock import Clock
 from jarvis.llm import ToolSpec
+
+if TYPE_CHECKING:
+    from jarvis.config import Settings
+    from jarvis.memory import Database
+
+
+@dataclass(frozen=True)
+class SkillContext:
+    owner_id: int  # the Discord user JARVIS serves; owns reminders/notes
+    db: "Database"
+    http: httpx.AsyncClient
+    clock: Clock
+    settings: "Settings"
 
 
 class NoParams(BaseModel):
@@ -29,6 +48,14 @@ class Skill(ABC):
     name: ClassVar[str]
     description: ClassVar[str]
     Params: ClassVar[type[BaseModel]] = NoParams
+
+    def __init__(self, ctx: SkillContext) -> None:
+        self.ctx = ctx
+
+    @classmethod
+    def is_enabled(cls, ctx: SkillContext) -> bool:
+        """Override to hide a skill when it isn't configured (e.g. no Google login yet)."""
+        return True
 
     @abstractmethod
     async def run(self, params: Any) -> str:

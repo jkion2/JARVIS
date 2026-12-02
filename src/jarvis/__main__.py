@@ -4,14 +4,18 @@ import asyncio
 import logging
 import sys
 
+import httpx
 from pydantic import ValidationError
 
+from jarvis import __version__
 from jarvis.bot import JarvisBot
 from jarvis.brain import Brain
+from jarvis.clock import Clock
 from jarvis.config import Settings
 from jarvis.llm.ollama_provider import OllamaProvider
 from jarvis.memory import Database
-from jarvis.skills import SkillRegistry
+from jarvis.scheduler import ReminderScheduler
+from jarvis.skills import SkillContext, SkillRegistry
 
 log = logging.getLogger("jarvis")
 
@@ -41,16 +45,37 @@ async def run(settings: Settings) -> None:
                 settings.ollama_host,
             )
 
-        brain = Brain(
-            llm,
-            db,
-            SkillRegistry.discover(),
-            history_messages=settings.history_messages,
-            max_tool_rounds=settings.max_tool_rounds,
-        )
-        bot = JarvisBot(brain, settings.allowed_user_id)
-        async with bot:
-            await bot.start(settings.discord_token.get_secret_value())
+        clock = Clock(settings.timezone)
+        async with httpx.AsyncClient(
+            timeout=15, headers={"User-Agent": f"jarvis/{__version__}"}
+        ) as http:
+            ctx = SkillContext(
+                owner_id=settings.allowed_user_id,
+                db=db,
+                http=http,
+                clock=clock,
+                settings=settings,
+            )
+            brain = Brain(
+                llm,
+                db,
+                SkillRegistry.discover(ctx),
+                clock,
+                home=settings.home_name,
+                history_messages=settings.history_messages,
+                max_tool_rounds=settings.max_tool_rounds,
+            )
+
+            # The scheduler needs the bot (to send DMs) and the bot starts the scheduler,
+            # so the job is a closure that looks up `bot` when it runs.
+            async def reminder_job() -> None:
+                await ReminderScheduler(
+                    db, clock, bot.notify, settings.reminder_poll_seconds
+                ).run_forever()
+
+            bot = JarvisBot(brain, settings.allowed_user_id, background_jobs=[reminder_job])
+            async with bot:
+                await bot.start(settings.discord_token.get_secret_value())
     finally:
         await db.close()
 

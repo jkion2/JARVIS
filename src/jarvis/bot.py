@@ -10,11 +10,13 @@ on the home network.
 
 import asyncio
 import logging
-from typing import Protocol
+from collections.abc import Callable, Coroutine
+from typing import Any, Protocol
 
 import discord
 
 from jarvis.brain import Brain
+from jarvis.clock import fmt_local
 from jarvis.llm import LLMUnavailableError
 
 log = logging.getLogger(__name__)
@@ -26,6 +28,8 @@ HELP_TEXT = """\
 `!help` — this message
 `!status` — check whether my brain (the LLM) is reachable
 `!reset` — forget our conversation history
+`!reminders` — upcoming reminders (works even when my brain is offline)
+`!notes` — things you've asked me to remember
 Anything else is a message to me."""
 
 OFFLINE_TEXT = (
@@ -61,7 +65,12 @@ def split_message(text: str, limit: int = DISCORD_MAX_LEN) -> list[str]:
 
 
 class JarvisBot(discord.Client):
-    def __init__(self, brain: Brain, allowed_user_id: int) -> None:
+    def __init__(
+        self,
+        brain: Brain,
+        allowed_user_id: int,
+        background_jobs: list[Callable[[], Coroutine[Any, Any, None]]] | None = None,
+    ) -> None:
         intents = discord.Intents.default()
         intents.message_content = True
         super().__init__(intents=intents)
@@ -69,6 +78,17 @@ class JarvisBot(discord.Client):
         self.allowed_user_id = allowed_user_id
         # One message at a time, so concurrent messages can't interleave their history.
         self._lock = asyncio.Lock()
+        self._background_jobs = background_jobs or []
+        self._tasks: list[asyncio.Task[None]] = []
+
+    async def setup_hook(self) -> None:
+        """Called once by discord.py before connecting: start background jobs."""
+        for job in self._background_jobs:
+            self._tasks.append(asyncio.create_task(self._run_when_ready(job)))
+
+    async def _run_when_ready(self, job: Callable[[], Coroutine[Any, Any, None]]) -> None:
+        await self.wait_until_ready()  # can't send DMs before we're connected
+        await job()
 
     async def on_ready(self) -> None:
         log.info("Connected to Discord as %s (id=%s)", self.user, self.user and self.user.id)
@@ -98,6 +118,17 @@ class JarvisBot(discord.Client):
                 f"Brain: {'online ✅' if up else 'offline ❌'} ({self.brain.llm.name})\n"
                 f"Skills: {', '.join(self.brain.skills.names) or 'none yet'}"
             )
+        elif command == "!reminders":
+            reminders = await self.brain.db.pending_reminders(message.author.id)
+            lines = [
+                f"#{r.id} {fmt_local(r.due_at, self.brain.clock)}: {r.text}" for r in reminders
+            ]
+            await message.channel.send("\n".join(lines) or "No upcoming reminders.")
+        elif command == "!notes":
+            notes = await self.brain.db.list_notes(message.author.id)
+            lines = [f"#{n.id}: {n.text}" for n in notes]
+            for chunk in split_message("\n".join(lines) or "No saved notes."):
+                await message.channel.send(chunk)
         else:
             await self._reply(message, text)
 
@@ -114,8 +145,10 @@ class JarvisBot(discord.Client):
         for chunk in split_message(reply):
             await message.channel.send(chunk)
 
-    async def notify(self, text: str) -> None:
-        """Proactively DM the owner (used by the scheduler from Phase 3)."""
-        user = self.get_user(self.allowed_user_id) or await self.fetch_user(self.allowed_user_id)
+    async def notify(self, user_id: int, text: str) -> None:
+        """Proactively DM a user (only ever the owner, enforced here)."""
+        if user_id != self.allowed_user_id:
+            raise PermissionError(f"Refusing to message non-owner user {user_id}")
+        user = self.get_user(user_id) or await self.fetch_user(user_id)
         for chunk in split_message(text):
             await user.send(chunk)

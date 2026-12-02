@@ -13,6 +13,7 @@ working memory for one turn and would mostly waste context on later turns.
 import logging
 import time
 
+from jarvis.clock import Clock
 from jarvis.llm import ChatMessage, LLMProvider
 from jarvis.memory import Database
 from jarvis.skills import SkillRegistry
@@ -21,13 +22,17 @@ log = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """\
 You are JARVIS, a personal assistant for one person. You talk to them through Discord, \
-usually on their phone.
+usually on their phone. Their home is {home} (timezone {tz}).
 
 - Be concise and direct; short answers read best on a phone. Use Markdown sparingly.
 - When a tool can answer the question or perform the action, use it rather than guessing.
 - If a tool returns an error, fix the arguments and try again, or explain the problem.
 - If you don't know something and no tool can find it, say so plainly.
+- Each user message starts with the current local time in [brackets]; use it for dates \
+and times, but don't repeat it back unless asked.
 """
+
+NOTES_HEADER = "\nThings the user asked you to remember (use them when relevant):\n"
 
 
 class Brain:
@@ -36,25 +41,35 @@ class Brain:
         llm: LLMProvider,
         db: Database,
         skills: SkillRegistry,
+        clock: Clock,
         *,
+        home: str,
         history_messages: int,
         max_tool_rounds: int,
-        system_prompt: str = SYSTEM_PROMPT,
     ) -> None:
         self.llm = llm
         self.db = db
         self.skills = skills
+        self.clock = clock
         self.history_messages = history_messages
         self.max_tool_rounds = max_tool_rounds
-        self.system_prompt = system_prompt
+        self.system_prompt = SYSTEM_PROMPT.format(home=home, tz=clock.tz.key)
+
+    async def _system_message(self, user_id: int) -> ChatMessage:
+        notes = await self.db.list_notes(user_id)
+        content = self.system_prompt
+        if notes:
+            content += NOTES_HEADER + "\n".join(f"#{n.id}: {n.text}" for n in notes)
+        return ChatMessage(role="system", content=content)
 
     async def respond(self, user_id: int, text: str) -> str:
         """Generate a reply. Raises LLMUnavailableError if the model can't be reached."""
         history = await self.db.recent_messages(user_id, self.history_messages)
         messages: list[ChatMessage] = [
-            ChatMessage(role="system", content=self.system_prompt),
+            await self._system_message(user_id),
             *(ChatMessage(role=m.role, content=m.content) for m in history),
-            ChatMessage(role="user", content=text),
+            # The timestamp is only added for the model; history stores the raw text.
+            ChatMessage(role="user", content=f"[{self.clock.describe_now()}] {text}"),
         ]
         tools = self.skills.specs()
 

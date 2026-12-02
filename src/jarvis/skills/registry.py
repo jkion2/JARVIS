@@ -8,7 +8,7 @@ import pkgutil
 from pydantic import ValidationError
 
 from jarvis.llm import ToolCall, ToolSpec
-from jarvis.skills.base import Skill
+from jarvis.skills.base import Skill, SkillContext
 
 log = logging.getLogger(__name__)
 
@@ -25,8 +25,8 @@ class SkillRegistry:
         self._skills[skill.name] = skill
 
     @classmethod
-    def discover(cls, package: str = "jarvis.skills.builtin") -> "SkillRegistry":
-        """Import every module in `package` and register each concrete Skill subclass.
+    def discover(cls, ctx: SkillContext, package: str = "jarvis.skills.builtin") -> "SkillRegistry":
+        """Import every module in `package` and register each concrete, enabled Skill.
 
         Adding a skill = dropping a new file into src/jarvis/skills/builtin/. No wiring needed.
         """
@@ -40,13 +40,19 @@ class SkillRegistry:
                     and not inspect.isabstract(obj)
                     and obj.__module__ == module.__name__
                 ):
-                    registry.register(obj())
+                    if obj.is_enabled(ctx):
+                        registry.register(obj(ctx))
+                    else:
+                        log.info("Skill %s is disabled (not configured)", obj.name)
         log.info("Loaded skills: %s", ", ".join(registry.names) or "(none)")
         return registry
 
     @property
     def names(self) -> list[str]:
         return sorted(self._skills)
+
+    def get(self, name: str) -> Skill | None:
+        return self._skills.get(name)
 
     def specs(self) -> list[ToolSpec]:
         return [s.spec() for s in self._skills.values()]

@@ -1,131 +1,100 @@
-"""Compare local models on tool-calling reliability and speed.
+"""Compare local models on tool-calling reliability and speed, using JARVIS's real skills.
 
 Usage:  uv run python scripts/compare_models.py [model ...]
 
-Each case sends one prompt with a set of stand-in tools (the real ones arrive in Phase 2)
-and checks whether the model called the expected tool — or correctly called none — with
-arguments that pass validation. Each case runs RUNS times because local models are not
-deterministic; a model that's right 2 out of 3 times is not reliable enough for reminders.
+Each case sends one prompt — with the real system prompt and the real tool list — and checks
+that the model called the expected tool (or correctly none), that its arguments pass the
+skill's own validation, and, where it matters, that the arguments mean the right thing
+(e.g. "6pm" became 18:00). Each case runs RUNS times because local models aren't
+deterministic: a model that's right 2 out of 3 times isn't reliable enough for reminders.
+No tool is actually executed.
 """
 
 import asyncio
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
+from typing import Any
 
-from pydantic import BaseModel, ValidationError
+import httpx
+from pydantic import ValidationError
 
-from jarvis.llm import ChatMessage, LLMUnavailableError, ToolSpec
+from jarvis.brain import NOTES_HEADER, SYSTEM_PROMPT
+from jarvis.clock import Clock
+from jarvis.config import Settings
+from jarvis.llm import ChatMessage, LLMUnavailableError
 from jarvis.llm.ollama_provider import OllamaProvider
+from jarvis.skills import SkillContext, SkillRegistry
 
-DEFAULT_MODELS = ["ornith-1.5:9b", "mimo-v2.6:9b", "bonsai-2:9b"]
+DEFAULT_MODELS = ["bonsai-2:9b", "mimo-v2.6:9b", "ornith-1.5:9b"]
 RUNS = 3
 
-
-class TimeArgs(BaseModel):
-    pass
-
-
-class ReminderArgs(BaseModel):
-    text: str
-    when: datetime  # ISO-8601 timestamp
-
-
-class NoteArgs(BaseModel):
-    text: str
-
-
-class WeatherArgs(BaseModel):
-    location: str | None = None
-
-
-ARG_MODELS: dict[str, type[BaseModel]] = {
-    "get_current_time": TimeArgs,
-    "set_reminder": ReminderArgs,
-    "save_note": NoteArgs,
-    "get_weather": WeatherArgs,
-}
-
-TOOLS = [
-    ToolSpec(
-        "get_current_time",
-        "Get the current local date and time.",
-        {"type": "object", "properties": {}},
-    ),
-    ToolSpec(
-        "set_reminder",
-        "Schedule a reminder that will be sent to the user at a specific time.",
-        {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string", "description": "What to remind the user about."},
-                "when": {
-                    "type": "string",
-                    "description": "ISO-8601 local datetime, e.g. 2026-12-02T18:00:00",
-                },
-            },
-            "required": ["text", "when"],
-        },
-    ),
-    ToolSpec(
-        "save_note",
-        "Remember a fact the user tells you, for later.",
-        {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
-    ),
-    ToolSpec(
-        "get_weather",
-        "Get the current weather and today's forecast.",
-        {
-            "type": "object",
-            "properties": {"location": {"type": "string", "description": "City; omit for home."}},
-        },
-    ),
-]
-
-SYSTEM = (
-    "You are JARVIS, a concise personal assistant. Use a tool whenever one fits. "
-    "The current local time is 2026-12-02T14:30:00."
-)
+# Frozen "now" for reproducible cases: Wed 2026-12-02 14:30 EST.
+CLOCK = Clock("America/New_York", now_utc=lambda: datetime(2026, 12, 2, 19, 30, tzinfo=UTC))
+NOTES = "#1: The user's wifi password is on the fridge."
 
 
 @dataclass
 class Case:
     prompt: str
-    expected_tool: str | None  # None = should answer directly without tools
+    expected_tools: set[str] | None  # None = should answer directly without tools
+    check_args: Callable[[Any], bool] | None = None  # receives the validated Params
+
+
+def due(p: Any) -> datetime:
+    return p.due(CLOCK)  # the skill's own date arithmetic
 
 
 CASES = [
-    Case("what time is it?", "get_current_time"),
-    Case("remind me at 6pm to call mom", "set_reminder"),
-    Case("in 20 minutes remind me to take the pizza out", "set_reminder"),
-    Case("remember that my wifi password is on the fridge", "save_note"),
-    Case("do I need an umbrella today?", "get_weather"),
+    Case("remind me at 6pm to call mom", {"set_reminder"},
+         lambda p: due(p).strftime("%d %H:%M") == "02 18:00"),
+    Case("in 20 minutes remind me to take the pizza out", {"set_reminder"},
+         lambda p: due(p).strftime("%d %H:%M") == "02 14:50"),
+    Case("remind me in 2 hours to check the laundry", {"set_reminder"},
+         lambda p: due(p).strftime("%d %H:%M") == "02 16:30"),
+    Case("remind me tomorrow at 9am to pay rent", {"set_reminder"},
+         lambda p: due(p).strftime("%d %H:%M") == "03 09:00"),
+    Case("remind me friday at 7:15pm about the game", {"set_reminder"},
+         lambda p: due(p).strftime("%d %H:%M") == "04 19:15"),
+    Case("what reminders do I have?", {"list_reminders"}),
+    # Checking the list first is a reasonable first step too.
+    Case("cancel reminder 3", {"cancel_reminder", "list_reminders"},
+         lambda p: getattr(p, "reminder_id", 3) == 3),
+    Case("remember that my dentist is Dr. Patel", {"remember"}),
+    Case("forget the thing about my wifi password", {"forget"}, lambda p: p.note_id == 1),
+    Case("do I need an umbrella today?", {"get_weather"},
+         lambda p: p.location is None or "orlando" in p.location.lower()),
+    Case("what's the weather like in Miami?", {"get_weather"},
+         lambda p: "miami" in (p.location or "").lower()),
+    Case("where's my wifi password?", None),  # answer is in the notes, no tool needed
     Case("what's the capital of Japan?", None),
     Case("thanks, that's all", None),
-]
+]  # fmt: skip
 
 
-def check(case: Case, msg: ChatMessage) -> tuple[bool, str]:
+def check(case: Case, msg: ChatMessage, registry: SkillRegistry) -> tuple[bool, str]:
     calls = msg.tool_calls
-    if case.expected_tool is None:
-        return (
-            not calls,
-            "answered directly" if not calls else f"called {calls[0].name} needlessly",
-        )
+    if case.expected_tools is None:
+        return (not calls, "answered directly" if not calls else f"called {calls[0].name}")
     if not calls:
         return False, "no tool call"
     call = calls[0]
-    if call.name != case.expected_tool:
+    if call.name not in case.expected_tools:
         return False, f"wrong tool {call.name}"
+    skill = registry.get(call.name)
+    assert skill is not None
     try:
-        ARG_MODELS[call.name].model_validate(call.arguments)
+        params = skill.Params.model_validate(call.arguments)
     except ValidationError as exc:
-        return False, f"bad args {call.arguments} ({exc.error_count()} errors)"
+        return False, f"invalid args {call.arguments} ({exc.error_count()} errors)"
+    if case.check_args and not case.check_args(params):
+        return False, f"wrong meaning {call.arguments}"
     return True, f"ok {call.arguments}"
 
 
-async def evaluate(model: str) -> None:
+async def evaluate(model: str, registry: SkillRegistry) -> None:
     llm = OllamaProvider(
         host="http://localhost:11434",
         model=model,
@@ -139,39 +108,46 @@ async def evaluate(model: str) -> None:
         print(f"\n## {model}: not available (is it pulled?)")
         return
 
-    # Warm-up so the first case isn't penalised by loading the model into VRAM.
-    t0 = time.perf_counter()
+    t0 = time.perf_counter()  # warm-up: load the model into VRAM before timing
     await llm.chat([ChatMessage(role="user", content="hi")], [])
     print(f"\n## {model}  (load + first reply: {time.perf_counter() - t0:.1f}s)")
 
+    system = SYSTEM_PROMPT.format(home="Orlando, FL", tz="America/New_York") + NOTES_HEADER + NOTES
+    tools = registry.specs()
     passed = total = 0
     latencies: list[float] = []
     for case in CASES:
         results = []
         for _ in range(RUNS):
             messages = [
-                ChatMessage(role="system", content=SYSTEM),
-                ChatMessage(role="user", content=case.prompt),
+                ChatMessage(role="system", content=system),
+                ChatMessage(role="user", content=f"[{CLOCK.describe_now()}] {case.prompt}"),
             ]
             t0 = time.perf_counter()
             try:
-                response = await llm.chat(messages, TOOLS)
+                response = await llm.chat(messages, tools)
             except LLMUnavailableError as exc:
                 results.append((False, f"error: {exc}"))
                 continue
             latencies.append(time.perf_counter() - t0)
-            results.append(check(case, response.message))
+            results.append(check(case, response.message, registry))
         ok = sum(r[0] for r in results)
         passed += ok
         total += RUNS
-        print(f"  {ok}/{RUNS}  {case.prompt!r:52} {results[-1][1]}")
+        detail = next((r[1] for r in results if not r[0]), results[-1][1])  # show a failure
+        print(f"  {ok}/{RUNS}  {case.prompt!r:50} {detail}")
     avg = sum(latencies) / len(latencies) if latencies else float("nan")
     print(f"  => {passed}/{total} passed ({passed / total:.0%}), avg {avg:.2f}s per request")
 
 
 async def main() -> None:
-    for model in sys.argv[1:] or DEFAULT_MODELS:
-        await evaluate(model)
+    settings = Settings(_env_file=None, discord_token="unused", allowed_user_id=0)  # type: ignore[call-arg]
+    async with httpx.AsyncClient() as http:
+        # The skills are only used for their schemas here; nothing touches db or http.
+        ctx = SkillContext(owner_id=0, db=None, http=http, clock=CLOCK, settings=settings)  # type: ignore[arg-type]
+        registry = SkillRegistry.discover(ctx)
+        for model in sys.argv[1:] or DEFAULT_MODELS:
+            await evaluate(model, registry)
 
 
 if __name__ == "__main__":

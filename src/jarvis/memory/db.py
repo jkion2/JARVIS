@@ -28,6 +28,26 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX idx_messages_user ON messages (user_id, id);
     """,
+    # v2: reminders and notes
+    """
+    CREATE TABLE reminders (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id    INTEGER NOT NULL,
+        text       TEXT    NOT NULL,
+        due_at     TEXT    NOT NULL,  -- UTC ISO-8601
+        created_at TEXT    NOT NULL,
+        sent_at    TEXT,              -- NULL until delivered
+        cancelled  INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX idx_reminders_pending ON reminders (sent_at, cancelled, due_at);
+
+    CREATE TABLE notes (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id    INTEGER NOT NULL,
+        text       TEXT    NOT NULL,
+        created_at TEXT    NOT NULL
+    );
+    """,
 ]
 
 
@@ -79,7 +99,7 @@ class Database:
     async def add_message(self, user_id: int, role: Role, content: str) -> None:
         await self.conn.execute(
             "INSERT INTO messages (user_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-            (user_id, role, content, datetime.now(UTC).isoformat()),
+            (user_id, role, content, _utcnow_iso()),
         )
         await self.conn.commit()
 
@@ -102,3 +122,102 @@ class Database:
         cur = await self.conn.execute("DELETE FROM messages WHERE user_id = ?", (user_id,))
         await self.conn.commit()
         return cur.rowcount
+
+    # --- reminders ---
+
+    async def add_reminder(self, user_id: int, text: str, due_at: datetime) -> int:
+        cur = await self.conn.execute(
+            "INSERT INTO reminders (user_id, text, due_at, created_at) VALUES (?, ?, ?, ?)",
+            (user_id, text, _to_utc_iso(due_at), _utcnow_iso()),
+        )
+        await self.conn.commit()
+        assert cur.lastrowid is not None
+        return cur.lastrowid
+
+    async def pending_reminders(self, user_id: int) -> list["Reminder"]:
+        """Not yet sent and not cancelled, soonest first."""
+        return await self._reminders(
+            "WHERE user_id = ? AND sent_at IS NULL AND cancelled = 0 ORDER BY due_at", (user_id,)
+        )
+
+    async def due_reminders(self, now: datetime) -> list["Reminder"]:
+        """Every user's reminders whose time has come but haven't been sent yet."""
+        return await self._reminders(
+            "WHERE sent_at IS NULL AND cancelled = 0 AND due_at <= ? ORDER BY due_at",
+            (_to_utc_iso(now),),
+        )
+
+    async def mark_reminder_sent(self, reminder_id: int, sent_at: datetime) -> None:
+        await self.conn.execute(
+            "UPDATE reminders SET sent_at = ? WHERE id = ?", (_to_utc_iso(sent_at), reminder_id)
+        )
+        await self.conn.commit()
+
+    async def cancel_reminder(self, user_id: int, reminder_id: int) -> bool:
+        cur = await self.conn.execute(
+            "UPDATE reminders SET cancelled = 1 "
+            "WHERE id = ? AND user_id = ? AND sent_at IS NULL AND cancelled = 0",
+            (reminder_id, user_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount == 1
+
+    async def _reminders(self, where: str, args: tuple[object, ...]) -> list["Reminder"]:
+        async with self.conn.execute(
+            f"SELECT id, user_id, text, due_at FROM reminders {where}", args
+        ) as cur:
+            rows = await cur.fetchall()
+        return [
+            Reminder(id=r[0], user_id=r[1], text=r[2], due_at=datetime.fromisoformat(r[3]))
+            for r in rows
+        ]
+
+    # --- notes ---
+
+    async def add_note(self, user_id: int, text: str) -> int:
+        cur = await self.conn.execute(
+            "INSERT INTO notes (user_id, text, created_at) VALUES (?, ?, ?)",
+            (user_id, text, _utcnow_iso()),
+        )
+        await self.conn.commit()
+        assert cur.lastrowid is not None
+        return cur.lastrowid
+
+    async def list_notes(self, user_id: int) -> list["Note"]:
+        async with self.conn.execute(
+            "SELECT id, text FROM notes WHERE user_id = ? ORDER BY id", (user_id,)
+        ) as cur:
+            rows = await cur.fetchall()
+        return [Note(id=r[0], text=r[1]) for r in rows]
+
+    async def delete_note(self, user_id: int, note_id: int) -> bool:
+        cur = await self.conn.execute(
+            "DELETE FROM notes WHERE id = ? AND user_id = ?", (note_id, user_id)
+        )
+        await self.conn.commit()
+        return cur.rowcount == 1
+
+
+@dataclass(frozen=True)
+class Reminder:
+    id: int
+    user_id: int
+    text: str
+    due_at: datetime  # timezone-aware, UTC
+
+
+@dataclass(frozen=True)
+class Note:
+    id: int
+    text: str
+
+
+def _to_utc_iso(dt: datetime) -> str:
+    """Stored timestamps are always UTC ISO strings, so they also sort correctly as text."""
+    if dt.tzinfo is None:
+        raise ValueError("Refusing to store a naive datetime; attach a timezone first")
+    return dt.astimezone(UTC).isoformat()
+
+
+def _utcnow_iso() -> str:
+    return datetime.now(UTC).isoformat()

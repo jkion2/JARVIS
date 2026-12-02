@@ -42,6 +42,20 @@ class Settings(BaseSettings):
     # Safety valve: max model↔tool round trips for a single user message.
     max_tool_rounds: int = Field(default=5, ge=1)
 
+    # --- Home / locale ---
+    # IANA timezone name. Used to interpret "6pm", show times, and schedule reminders.
+    # (Everything is *stored* in UTC; this only affects input and display.)
+    timezone: str = "America/New_York"
+    home_name: str = "Orlando, FL"
+    home_latitude: float = 28.5384
+    home_longitude: float = -81.3789
+    # "fahrenheit" or "celsius"
+    temperature_unit: str = "fahrenheit"
+
+    # --- Scheduler ---
+    # How often to check for due reminders, in seconds.
+    reminder_poll_seconds: float = Field(default=30.0, gt=0)
+
     # --- Storage / logging ---
     db_path: Path = Path("data/jarvis.db")
     log_level: str = "INFO"
