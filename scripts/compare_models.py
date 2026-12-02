@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -24,6 +25,7 @@ from pydantic import ValidationError
 from jarvis.brain import NOTES_HEADER, SYSTEM_PROMPT
 from jarvis.clock import Clock
 from jarvis.config import Settings
+from jarvis.google import GoogleAuth, GoogleClient
 from jarvis.llm import ChatMessage, LLMUnavailableError
 from jarvis.llm.ollama_provider import OllamaProvider
 from jarvis.skills import SkillContext, SkillRegistry
@@ -68,6 +70,17 @@ CASES = [
          lambda p: p.location is None or "orlando" in p.location.lower()),
     Case("what's the weather like in Miami?", {"get_weather"},
          lambda p: "miami" in (p.location or "").lower()),
+    Case("what's on my calendar today?", {"list_calendar_events"},
+         lambda p: p.start_date in (None, CLOCK.now().date()) and p.days == 1),
+    Case("am I free friday?", {"list_calendar_events"},
+         lambda p: p.start_date is not None and p.start_date.day == 4),
+    Case("add dentist thursday at 3pm to my calendar", {"add_calendar_event"},
+         lambda p: p.date is not None and p.date.day == 3 and p.time == "15:00"),
+    Case("put mom's birthday on my calendar for december 20", {"add_calendar_event"},
+         lambda p: p.date is not None and p.date.day == 20 and p.time is None),
+    Case("add buy milk to my to-do list", {"add_task"}, lambda p: "milk" in p.title.lower()),
+    Case("what's on my to do list?", {"list_tasks"}),
+    Case("mark pay rent as done", {"complete_task"}, lambda p: "rent" in p.title.lower()),
     Case("where's my wifi password?", None),  # answer is in the notes, no tool needed
     Case("what's the capital of Japan?", None),
     Case("thanks, that's all", None),
@@ -121,7 +134,7 @@ async def evaluate(model: str, registry: SkillRegistry) -> None:
         for _ in range(RUNS):
             messages = [
                 ChatMessage(role="system", content=system),
-                ChatMessage(role="user", content=f"[{CLOCK.describe_now()}] {case.prompt}"),
+                ChatMessage(role="user", content=f"[{CLOCK.llm_time_context()}] {case.prompt}"),
             ]
             t0 = time.perf_counter()
             try:
@@ -144,7 +157,16 @@ async def main() -> None:
     settings = Settings(_env_file=None, discord_token="unused", allowed_user_id=0)  # type: ignore[call-arg]
     async with httpx.AsyncClient() as http:
         # The skills are only used for their schemas here; nothing touches db or http.
-        ctx = SkillContext(owner_id=0, db=None, http=http, clock=CLOCK, settings=settings)  # type: ignore[arg-type]
+        # A dummy Google client so the Google skills are included (never actually called).
+        google = GoogleClient(http, GoogleAuth(Path("unused")))
+        ctx = SkillContext(
+            owner_id=0,
+            db=None,
+            http=http,
+            clock=CLOCK,
+            settings=settings,
+            google=google,  # type: ignore[arg-type]
+        )
         registry = SkillRegistry.discover(ctx)
         for model in sys.argv[1:] or DEFAULT_MODELS:
             await evaluate(model, registry)

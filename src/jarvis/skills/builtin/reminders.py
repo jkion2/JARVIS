@@ -7,7 +7,6 @@ current time) or just "T18:00:00" with no date. So the model fills in simple pie
 code does the date arithmetic.
 """
 
-import re
 from datetime import date as Date
 from datetime import datetime, timedelta
 from datetime import time as Time
@@ -16,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from jarvis.clock import Clock, fmt_local
 from jarvis.skills import NoParams, Skill
+from jarvis.skills.common import TIME_PATTERN, normalize_time
 
 # Accept times up to this far in the past (model rounding, slow replies) and send them now.
 GRACE = timedelta(minutes=2)
@@ -25,7 +25,7 @@ class SetReminderParams(BaseModel):
     text: str = Field(min_length=1, description="What to remind the user about.")
     time: str | None = Field(
         default=None,
-        pattern=r"^([01]?\d|2[0-3]):[0-5]\d$",
+        pattern=TIME_PATTERN,
         description="24-hour local time exactly as the user said it, e.g. '6pm' -> '18:00', "
         "'7:15am' -> '07:15'. Use with optional date. Don't use with in_minutes.",
     )
@@ -41,20 +41,7 @@ class SetReminderParams(BaseModel):
         "Don't use with time.",
     )
 
-    @field_validator("time", mode="before")
-    @classmethod
-    def normalize_12h(cls, v: object) -> object:
-        """Be lenient about what models send: accept '9am', '7:15 pm', '18:00:00'."""
-        if not isinstance(v, str):
-            return v
-        m = re.fullmatch(r"\s*(\d{1,2})(?::(\d{2}))?(?::00)?\s*([ap])\.?m?\.?\s*", v.lower())
-        if m:
-            hour, minute, ampm = int(m[1]), int(m[2] or 0), m[3]
-            if 1 <= hour <= 12:
-                hour = hour % 12 + (12 if ampm == "p" else 0)
-                return f"{hour:02d}:{minute:02d}"
-        m = re.fullmatch(r"\s*(\d{1,2}):(\d{2}):00\s*", v)
-        return f"{int(m[1]):02d}:{m[2]}" if m else v
+    _normalize_time = field_validator("time", mode="before")(normalize_time)
 
     @model_validator(mode="after")
     def exactly_one_way(self) -> "SetReminderParams":

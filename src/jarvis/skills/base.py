@@ -26,6 +26,7 @@ from jarvis.llm import ToolSpec
 
 if TYPE_CHECKING:
     from jarvis.config import Settings
+    from jarvis.google import GoogleClient
     from jarvis.memory import Database
 
 
@@ -36,6 +37,7 @@ class SkillContext:
     http: httpx.AsyncClient
     clock: Clock
     settings: "Settings"
+    google: "GoogleClient | None" = None  # None until the owner has logged in to Google
 
 
 class NoParams(BaseModel):

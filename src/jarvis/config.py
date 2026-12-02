@@ -52,6 +52,14 @@ class Settings(BaseSettings):
     # "fahrenheit" or "celsius"
     temperature_unit: str = "fahrenheit"
 
+    # --- Google (Calendar + Tasks) ---
+    # OAuth client downloaded from Google Cloud Console (Desktop app type).
+    google_client_file: Path = Path("secrets/google_client.json")
+    # Created by `uv run python -m jarvis.google.login`. Google skills are disabled until it exists.
+    google_token_file: Path = Path("secrets/google_token.json")
+    google_calendar_id: str = "primary"
+    google_tasklist_id: str = "@default"
+
     # --- Scheduler ---
     # How often to check for due reminders, in seconds.
     reminder_poll_seconds: float = Field(default=30.0, gt=0)

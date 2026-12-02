@@ -12,6 +12,7 @@ from jarvis.bot import JarvisBot
 from jarvis.brain import Brain
 from jarvis.clock import Clock
 from jarvis.config import Settings
+from jarvis.google import GoogleAuth, GoogleClient
 from jarvis.llm.ollama_provider import OllamaProvider
 from jarvis.memory import Database
 from jarvis.scheduler import ReminderScheduler
@@ -49,12 +50,20 @@ async def run(settings: Settings) -> None:
         async with httpx.AsyncClient(
             timeout=15, headers={"User-Agent": f"jarvis/{__version__}"}
         ) as http:
+            google_auth = GoogleAuth(settings.google_token_file)
+            if google_auth.exists():
+                google: GoogleClient | None = GoogleClient(http, google_auth)
+                log.info("Google account connected")
+            else:
+                google = None
+                log.info("Google not connected (run: uv run python -m jarvis.google.login)")
             ctx = SkillContext(
                 owner_id=settings.allowed_user_id,
                 db=db,
                 http=http,
                 clock=clock,
                 settings=settings,
+                google=google,
             )
             brain = Brain(
                 llm,

@@ -6,7 +6,7 @@ datetime.now() so tests can freeze time.
 """
 
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 
@@ -28,6 +28,17 @@ class Clock:
     def describe_now(self) -> str:
         """Human/LLM-friendly current time, e.g. 'Wednesday 2026-12-02 14:30 EST'."""
         return self.now().strftime("%A %Y-%m-%d %H:%M %Z")
+
+    def llm_time_context(self) -> str:
+        """Current time plus the dates of the coming week, for the model.
+
+        Small models are bad at weekday arithmetic: benchmarking showed one mapping
+        "Friday" to Saturday's date every time. Listing the dates removes the need to work
+        them out: 'Now: Wednesday 2026-12-02 14:30 EST. Next days: Thu 2026-12-03, ...'
+        """
+        today = self.now().date()
+        upcoming = ", ".join(f"{(today + timedelta(days=i)):%a %Y-%m-%d}" for i in range(1, 8))
+        return f"Now: {self.describe_now()}. Next days: {upcoming}"
 
 
 def fmt_local(dt: datetime, clock: Clock) -> str:

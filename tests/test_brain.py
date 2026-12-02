@@ -36,7 +36,10 @@ async def test_current_time_and_home_are_given_to_model(db, ctx, clock) -> None:
     await make_brain(llm, db, ctx, clock).respond(OWNER, "hi")
     sent, _ = llm.calls[0]
     assert "Orlando, FL" in sent[0].content and "America/New_York" in sent[0].content
-    assert sent[-1].content == "[Wednesday 2026-12-02 14:30 EST] hi"
+    assert sent[-1].content.startswith(
+        "[Now: Wednesday 2026-12-02 14:30 EST. Next days: Thu 2026-12-03, Fri 2026-12-04,"
+    )
+    assert sent[-1].content.endswith("Wed 2026-12-09] hi")
 
 
 async def test_notes_are_in_system_prompt(db, ctx, clock) -> None:

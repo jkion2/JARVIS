@@ -28,8 +28,8 @@ usually on their phone. Their home is {home} (timezone {tz}).
 - When a tool can answer the question or perform the action, use it rather than guessing.
 - If a tool returns an error, fix the arguments and try again, or explain the problem.
 - If you don't know something and no tool can find it, say so plainly.
-- Each user message starts with the current local time in [brackets]; use it for dates \
-and times, but don't repeat it back unless asked.
+- Each user message starts with the current local time and the dates of the next 7 days \
+in [brackets]. Use that list to turn weekday names into dates; don't repeat it back.
 """
 
 NOTES_HEADER = "\nThings the user asked you to remember (use them when relevant):\n"
@@ -69,7 +69,7 @@ class Brain:
             await self._system_message(user_id),
             *(ChatMessage(role=m.role, content=m.content) for m in history),
             # The timestamp is only added for the model; history stores the raw text.
-            ChatMessage(role="user", content=f"[{self.clock.describe_now()}] {text}"),
+            ChatMessage(role="user", content=f"[{self.clock.llm_time_context()}] {text}"),
         ]
         tools = self.skills.specs()
 

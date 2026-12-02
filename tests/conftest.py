@@ -1,7 +1,10 @@
 """Shared test fixtures and fakes."""
 
+import dataclasses
+import json
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 import pytest
@@ -9,6 +12,7 @@ from pydantic import BaseModel
 
 from jarvis.clock import Clock
 from jarvis.config import Settings
+from jarvis.google import GoogleAuth, GoogleClient
 from jarvis.llm import ChatMessage, LLMResponse, LLMUnavailableError, ToolSpec
 from jarvis.memory import Database
 from jarvis.skills import Skill, SkillContext
@@ -108,3 +112,28 @@ async def ctx(
     transport = httpx.MockTransport(lambda req: http_handler["fn"](req))
     async with httpx.AsyncClient(transport=transport) as http:
         yield SkillContext(owner_id=OWNER, db=db, http=http, clock=clock, settings=make_settings())
+
+
+def write_token(path: Path, expires_in: timedelta) -> None:
+    expiry = (datetime.now(UTC) + expires_in).replace(tzinfo=None).isoformat() + "Z"
+    path.write_text(
+        json.dumps(
+            {
+                "token": "access-1",
+                "refresh_token": "refresh-1",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "client_id": "cid",
+                "client_secret": "csecret",
+                "expiry": expiry,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+@pytest.fixture
+def google_ctx(ctx: SkillContext, tmp_path: Path) -> SkillContext:
+    """A SkillContext logged in to a fake Google account (token valid for an hour)."""
+    token = tmp_path / "google_token.json"
+    write_token(token, timedelta(hours=1))
+    return dataclasses.replace(ctx, google=GoogleClient(ctx.http, GoogleAuth(token)))
