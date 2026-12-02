@@ -1,0 +1,95 @@
+"""The brain: turns one user message into one reply.
+
+Flow for each message:
+  1. Load recent history from SQLite and build the prompt (system prompt + history + new msg).
+  2. Ask the LLM. If it requests tool calls, run them via the SkillRegistry, append the
+     results, and ask again. Repeat until it answers in plain text (or we hit a limit).
+  3. Save the user message and the final reply, return the reply.
+
+Only the user message and the final reply are persisted. Intermediate tool calls are
+working memory for one turn and would mostly waste context on later turns.
+"""
+
+import logging
+import time
+
+from jarvis.llm import ChatMessage, LLMProvider
+from jarvis.memory import Database
+from jarvis.skills import SkillRegistry
+
+log = logging.getLogger(__name__)
+
+SYSTEM_PROMPT = """\
+You are JARVIS, a personal assistant for one person. You talk to them through Discord, \
+usually on their phone.
+
+- Be concise and direct; short answers read best on a phone. Use Markdown sparingly.
+- When a tool can answer the question or perform the action, use it rather than guessing.
+- If a tool returns an error, fix the arguments and try again, or explain the problem.
+- If you don't know something and no tool can find it, say so plainly.
+"""
+
+
+class Brain:
+    def __init__(
+        self,
+        llm: LLMProvider,
+        db: Database,
+        skills: SkillRegistry,
+        *,
+        history_messages: int,
+        max_tool_rounds: int,
+        system_prompt: str = SYSTEM_PROMPT,
+    ) -> None:
+        self.llm = llm
+        self.db = db
+        self.skills = skills
+        self.history_messages = history_messages
+        self.max_tool_rounds = max_tool_rounds
+        self.system_prompt = system_prompt
+
+    async def respond(self, user_id: int, text: str) -> str:
+        """Generate a reply. Raises LLMUnavailableError if the model can't be reached."""
+        history = await self.db.recent_messages(user_id, self.history_messages)
+        messages: list[ChatMessage] = [
+            ChatMessage(role="system", content=self.system_prompt),
+            *(ChatMessage(role=m.role, content=m.content) for m in history),
+            ChatMessage(role="user", content=text),
+        ]
+        tools = self.skills.specs()
+
+        started = time.perf_counter()
+        prompt_tokens = completion_tokens = 0
+        reply: str | None = None
+
+        for _ in range(self.max_tool_rounds):
+            response = await self.llm.chat(messages, tools)
+            prompt_tokens += response.usage.prompt_tokens
+            completion_tokens += response.usage.completion_tokens
+            messages.append(response.message)
+
+            if not response.message.tool_calls:
+                reply = response.message.content.strip()
+                break
+
+            for call in response.message.tool_calls:
+                log.info("Tool call: %s(%s)", call.name, call.arguments)
+                result = await self.skills.execute(call)
+                log.debug("Tool result from %s: %s", call.name, result)
+                messages.append(ChatMessage(role="tool", content=result, tool_name=call.name))
+        else:
+            reply = "Sorry, I got stuck in a loop of tool calls and gave up on that one."
+            log.warning("Hit max_tool_rounds=%d for message %r", self.max_tool_rounds, text)
+
+        if not reply:
+            reply = "(I didn't come up with a reply — try rephrasing?)"
+
+        log.info(
+            "Replied in %.1fs (prompt=%d tokens, completion=%d tokens)",
+            time.perf_counter() - started,
+            prompt_tokens,
+            completion_tokens,
+        )
+        await self.db.add_message(user_id, "user", text)
+        await self.db.add_message(user_id, "assistant", reply)
+        return reply
