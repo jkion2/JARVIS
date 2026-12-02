@@ -26,3 +26,6 @@ dist/
 .idea/
 Thumbs.db
 .DS_Store
+
+# Google OAuth client + token
+secrets/
