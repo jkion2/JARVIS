@@ -4,8 +4,7 @@ A personal AI assistant I talk to from my phone over Discord. It runs on hardwar
 a self-hosted LLM on my GPU PC does the thinking, and Python "skills" let it actually do
 things (set reminders, check the weather, …) instead of only chatting.
 
-> **Status:** Phase 2 skills built; Google integration awaiting a live test. Next up: the
-> morning briefing. See the [roadmap](#roadmap).
+> **Status:** Phase 2 complete. Next up: the morning briefing and service alerts. See the [roadmap](#roadmap).
 
 ## What it can do
 
