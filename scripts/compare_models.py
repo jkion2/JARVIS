@@ -81,6 +81,11 @@ CASES = [
     Case("add buy milk to my to-do list", {"add_task"}, lambda p: "milk" in p.title.lower()),
     Case("what's on my to do list?", {"list_tasks"}),
     Case("mark pay rent as done", {"complete_task"}, lambda p: "rent" in p.title.lower()),
+    Case("mute alerts until 7am", {"mute_alerts"}, lambda p: p.until == "07:00"),
+    Case("mute notifications for 2 hours", {"mute_alerts"}, lambda p: p.minutes == 120),
+    Case("turn alerts back on", {"unmute_alerts"}),
+    Case("is everything ok with my systems?", {"system_status"}),
+    Case("is the internet down?", {"system_status"}),
     Case("where's my wifi password?", None),  # answer is in the notes, no tool needed
     Case("what's the capital of Japan?", None),
     Case("thanks, that's all", None),
@@ -166,6 +171,9 @@ async def main() -> None:
             clock=CLOCK,
             settings=settings,
             google=google,  # type: ignore[arg-type]
+            # Placeholders so the alert/monitor skills are offered (never actually called).
+            alerts=object(),  # type: ignore[arg-type]
+            monitor=object(),  # type: ignore[arg-type]
         )
         registry = SkillRegistry.discover(ctx)
         for model in sys.argv[1:] or DEFAULT_MODELS:

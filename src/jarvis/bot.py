@@ -15,9 +15,12 @@ from typing import Any, Protocol
 
 import discord
 
+from jarvis.alerts import AlertManager
 from jarvis.brain import Brain
+from jarvis.briefing import BriefingScheduler
 from jarvis.clock import fmt_local
 from jarvis.llm import LLMUnavailableError
+from jarvis.monitoring import Monitor
 
 log = logging.getLogger(__name__)
 
@@ -28,9 +31,13 @@ HELP_TEXT = """\
 `!help` — this message
 `!status` — check whether my brain (the LLM) is reachable
 `!reset` — forget our conversation history
-`!reminders` — upcoming reminders (works even when my brain is offline)
+`!reminders` — upcoming reminders
 `!notes` — things you've asked me to remember
-Anything else is a message to me."""
+`!health` — system and service status
+`!briefing` — send the morning briefing now
+`!unmute` — turn alerts back on
+These all work even when my brain is offline. Anything else is a message to me.
+(To mute alerts, just ask: "mute alerts until 7am".)"""
 
 OFFLINE_TEXT = (
     "My brain is offline right now — the PC running the model is off or unreachable. "
@@ -70,12 +77,18 @@ class JarvisBot(discord.Client):
         brain: Brain,
         allowed_user_id: int,
         background_jobs: list[Callable[[], Coroutine[Any, Any, None]]] | None = None,
+        briefing: BriefingScheduler | None = None,
+        alerts: AlertManager | None = None,
+        monitor: Monitor | None = None,
     ) -> None:
         intents = discord.Intents.default()
         intents.message_content = True
         super().__init__(intents=intents)
         self.brain = brain
         self.allowed_user_id = allowed_user_id
+        self.briefing = briefing
+        self.alerts = alerts
+        self.monitor = monitor
         # One message at a time, so concurrent messages can't interleave their history.
         self._lock = asyncio.Lock()
         self._background_jobs = background_jobs or []
@@ -129,6 +142,21 @@ class JarvisBot(discord.Client):
             lines = [f"#{n.id}: {n.text}" for n in notes]
             for chunk in split_message("\n".join(lines) or "No saved notes."):
                 await message.channel.send(chunk)
+        elif command == "!health":
+            text = self.monitor.summary() if self.monitor else "Monitoring is off."
+            if self.alerts and (until := await self.alerts.muted_until()):
+                text += f"\n🔕 Alerts muted until {fmt_local(until, self.brain.clock)}"
+            await message.channel.send(text)
+        elif command == "!briefing":
+            if self.briefing is None:
+                await message.channel.send("The morning briefing is turned off (BRIEFING_TIME).")
+            else:
+                async with message.channel.typing():
+                    await self.briefing.send_now()
+        elif command == "!unmute":
+            if self.alerts:
+                await self.alerts.unmute()
+            await message.channel.send("🔔 Alerts are on.")
         else:
             await self._reply(message, text)
 

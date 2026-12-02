@@ -19,7 +19,7 @@ class Outbox:
 async def test_reminder_is_sent_once_when_due(db: Database, clock: FakeClock) -> None:
     await db.add_reminder(OWNER, "stretch", clock.now() + timedelta(minutes=10))
     outbox = Outbox()
-    scheduler = ReminderScheduler(db, clock, outbox, poll_seconds=30)
+    scheduler = ReminderScheduler(db, clock, outbox)
 
     assert await scheduler.run_once() == 0  # not due yet
     clock.advance(minutes=10)
@@ -33,14 +33,14 @@ async def test_overdue_reminder_is_marked_late(db: Database, clock: FakeClock) -
     await db.add_reminder(OWNER, "take meds", clock.now())
     clock.advance(hours=3)  # e.g. JARVIS was down
     outbox = Outbox()
-    await ReminderScheduler(db, clock, outbox, poll_seconds=30).run_once()
+    await ReminderScheduler(db, clock, outbox).run_once()
     assert "late, was due Wed Dec 02 2:30 PM" in outbox.sent[0][1]
 
 
 async def test_failed_delivery_is_retried(db: Database, clock: FakeClock) -> None:
     await db.add_reminder(OWNER, "retry me", clock.now())
     outbox = Outbox(fail=True)
-    scheduler = ReminderScheduler(db, clock, outbox, poll_seconds=30)
+    scheduler = ReminderScheduler(db, clock, outbox)
     assert await scheduler.run_once() == 0
     outbox.fail = False
     assert await scheduler.run_once() == 1
@@ -50,5 +50,5 @@ async def test_cancelled_reminder_is_not_sent(db: Database, clock: FakeClock) ->
     rid = await db.add_reminder(OWNER, "nevermind", clock.now())
     await db.cancel_reminder(OWNER, rid)
     outbox = Outbox()
-    await ReminderScheduler(db, clock, outbox, poll_seconds=30).run_once()
+    await ReminderScheduler(db, clock, outbox).run_once()
     assert outbox.sent == []

@@ -25,9 +25,11 @@ from jarvis.clock import Clock
 from jarvis.llm import ToolSpec
 
 if TYPE_CHECKING:
+    from jarvis.alerts import AlertManager
     from jarvis.config import Settings
     from jarvis.google import GoogleClient
     from jarvis.memory import Database
+    from jarvis.monitoring import Monitor
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,8 @@ class SkillContext:
     clock: Clock
     settings: "Settings"
     google: "GoogleClient | None" = None  # None until the owner has logged in to Google
+    alerts: "AlertManager | None" = None
+    monitor: "Monitor | None" = None
 
 
 class NoParams(BaseModel):

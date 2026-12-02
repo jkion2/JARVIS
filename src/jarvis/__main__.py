@@ -3,19 +3,24 @@
 import asyncio
 import logging
 import sys
+from datetime import time as Time
 
 import httpx
 from pydantic import ValidationError
 
 from jarvis import __version__
+from jarvis.alerts import AlertManager
 from jarvis.bot import JarvisBot
 from jarvis.brain import Brain
+from jarvis.briefing import BriefingScheduler
 from jarvis.clock import Clock
 from jarvis.config import Settings
 from jarvis.google import GoogleAuth, GoogleClient
 from jarvis.llm.ollama_provider import OllamaProvider
 from jarvis.memory import Database
-from jarvis.scheduler import ReminderScheduler
+from jarvis.monitoring import Monitor
+from jarvis.monitoring.setup import build_checks
+from jarvis.scheduler import ReminderScheduler, periodic
 from jarvis.skills import SkillContext, SkillRegistry
 
 log = logging.getLogger("jarvis")
@@ -57,6 +62,17 @@ async def run(settings: Settings) -> None:
             else:
                 google = None
                 log.info("Google not connected (run: uv run python -m jarvis.google.login)")
+
+            # Alerts, reminders and the briefing need the bot to send DMs, but the bot needs
+            # the brain (and so the skills, alerts and monitor) to be built first. This
+            # function looks the bot up only when it's called, by which time it exists.
+            async def notify(user_id: int, text: str) -> None:
+                await bot.notify(user_id, text)
+
+            alerts = AlertManager(db, clock, notify, settings.allowed_user_id)
+            monitor = Monitor(
+                build_checks(settings, http), alerts, clock, settings.monitor_fail_threshold
+            )
             ctx = SkillContext(
                 owner_id=settings.allowed_user_id,
                 db=db,
@@ -64,6 +80,8 @@ async def run(settings: Settings) -> None:
                 clock=clock,
                 settings=settings,
                 google=google,
+                alerts=alerts,
+                monitor=monitor,
             )
             brain = Brain(
                 llm,
@@ -74,15 +92,32 @@ async def run(settings: Settings) -> None:
                 history_messages=settings.history_messages,
                 max_tool_rounds=settings.max_tool_rounds,
             )
+            briefing = (
+                BriefingScheduler(ctx, monitor, notify, Time.fromisoformat(settings.briefing_time))
+                if settings.briefing_time
+                else None
+            )
 
-            # The scheduler needs the bot (to send DMs) and the bot starts the scheduler,
-            # so the job is a closure that looks up `bot` when it runs.
-            async def reminder_job() -> None:
-                await ReminderScheduler(
-                    db, clock, bot.notify, settings.reminder_poll_seconds
-                ).run_forever()
+            jobs = [
+                periodic(
+                    ReminderScheduler(db, clock, notify).run_once,
+                    settings.reminder_poll_seconds,
+                    "reminders",
+                ),
+                periodic(alerts.flush, 30, "alert flush"),
+                periodic(monitor.run_once, settings.monitor_interval_seconds, "monitor"),
+            ]
+            if briefing:
+                jobs.append(periodic(briefing.run_once, 30, "briefing"))
 
-            bot = JarvisBot(brain, settings.allowed_user_id, background_jobs=[reminder_job])
+            bot = JarvisBot(
+                brain,
+                settings.allowed_user_id,
+                background_jobs=jobs,
+                briefing=briefing,
+                alerts=alerts,
+                monitor=monitor,
+            )
             async with bot:
                 await bot.start(settings.discord_token.get_secret_value())
     finally:

@@ -43,5 +43,9 @@ class Clock:
 
 def fmt_local(dt: datetime, clock: Clock) -> str:
     """Format a datetime for the user, e.g. 'Wed Dec 02 6:00 PM'."""
-    local = clock.localize(dt)
-    return local.strftime("%a %b %d ") + local.strftime("%I:%M %p").lstrip("0")
+    return clock.localize(dt).strftime("%a %b %d ") + fmt_time(dt, clock)
+
+
+def fmt_time(dt: datetime, clock: Clock) -> str:
+    """Just the local time of day, e.g. '6:00 PM'."""
+    return clock.localize(dt).strftime("%I:%M %p").lstrip("0")

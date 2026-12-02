@@ -48,6 +48,21 @@ MIGRATIONS: list[str] = [
         created_at TEXT    NOT NULL
     );
     """,
+    # v3: alerts (history + queue while muted) and small persistent key/value state
+    """
+    CREATE TABLE alerts (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        text         TEXT NOT NULL,
+        created_at   TEXT NOT NULL,
+        delivered_at TEXT            -- NULL while held back by a mute
+    );
+    CREATE INDEX idx_alerts_undelivered ON alerts (delivered_at);
+
+    CREATE TABLE kv (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    """,
 ]
 
 
@@ -196,6 +211,57 @@ class Database:
         )
         await self.conn.commit()
         return cur.rowcount == 1
+
+    # --- alerts ---
+
+    async def add_alert(self, text: str, at: datetime, delivered: bool) -> int:
+        now = _to_utc_iso(at)
+        cur = await self.conn.execute(
+            "INSERT INTO alerts (text, created_at, delivered_at) VALUES (?, ?, ?)",
+            (text, now, now if delivered else None),
+        )
+        await self.conn.commit()
+        assert cur.lastrowid is not None
+        return cur.lastrowid
+
+    async def undelivered_alerts(self) -> list["Alert"]:
+        async with self.conn.execute(
+            "SELECT id, text, created_at FROM alerts WHERE delivered_at IS NULL ORDER BY id"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [Alert(id=r[0], text=r[1], created_at=datetime.fromisoformat(r[2])) for r in rows]
+
+    async def mark_alerts_delivered(self, ids: list[int], at: datetime) -> None:
+        now = _to_utc_iso(at)
+        await self.conn.executemany(
+            "UPDATE alerts SET delivered_at = ? WHERE id = ?", [(now, i) for i in ids]
+        )
+        await self.conn.commit()
+
+    # --- key/value state (mute-until time, last briefing date, ...) ---
+
+    async def kv_get(self, key: str) -> str | None:
+        async with self.conn.execute("SELECT value FROM kv WHERE key = ?", (key,)) as cur:
+            row = await cur.fetchone()
+        return row[0] if row else None
+
+    async def kv_set(self, key: str, value: str | None) -> None:
+        if value is None:
+            await self.conn.execute("DELETE FROM kv WHERE key = ?", (key,))
+        else:
+            await self.conn.execute(
+                "INSERT INTO kv (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+        await self.conn.commit()
+
+
+@dataclass(frozen=True)
+class Alert:
+    id: int
+    text: str
+    created_at: datetime
 
 
 @dataclass(frozen=True)

@@ -4,7 +4,7 @@ A personal AI assistant I talk to from my phone over Discord. It runs on hardwar
 a self-hosted LLM on my GPU PC does the thinking, and Python "skills" let it actually do
 things (set reminders, check the weather, …) instead of only chatting.
 
-> **Status:** Phase 2 complete. Next up: the morning briefing and service alerts. See the [roadmap](#roadmap).
+> **Status:** Phase 3 in progress: briefing, monitoring and alerts done; voice messages next. See the [roadmap](#roadmap).
 
 ## What it can do
 
@@ -17,8 +17,20 @@ things (set reminders, check the weather, …) instead of only chatting.
 | "What's on today?" / "Am I free Friday?" | `list_calendar_events` (Google Calendar) |
 | "Add dentist Thursday 3pm to my calendar" | `add_calendar_event` |
 | "Add buy milk to my to-do list" / "What's on my list?" / "Mark pay rent done" | `add_task`, `list_tasks`, `complete_task` (Google Tasks) |
+| "Is everything OK?" / "Is the internet down?" | `system_status` |
+| "Mute alerts until 7am" / "…for 2 hours" / "Turn alerts back on" | `mute_alerts`, `unmute_alerts` |
 
-Commands that work even when the LLM is offline: `!help`, `!status`, `!reminders`, `!notes`, `!reset`.
+**Proactive messages (no LLM needed, so they work when the GPU PC is off):**
+- **Morning briefing** at 7:00: weather, today's calendar, open tasks, today's reminders
+  and any system problems. Each section fails independently. If JARVIS was down at 7:00,
+  it catches up when it starts (until noon).
+- **Alerts** when something breaks and again when it recovers: internet, router, Ollama on
+  the gaming PC, running on battery (= a power cut, on the laptop server), low disk, high
+  memory, CPU temperature, plus any URLs or `host:port`s listed in `MONITOR_SERVICES`.
+  Muted alerts are saved and sent as one digest when the mute ends.
+
+Commands that work even when the LLM is offline: `!help`, `!status`, `!health`, `!briefing`,
+`!reminders`, `!notes`, `!unmute`, `!reset`.
 
 ## Architecture
 
@@ -44,7 +56,10 @@ Commands that work even when the LLM is offline: `!help`, `!status`, `!reminders
 | `brain.py` | One message in, one reply out: loads history, calls the LLM, runs any requested tools, loops until a plain-text answer, saves the exchange. |
 | `llm/` | `LLMProvider` interface + provider-neutral message types. `OllamaProvider` is the only implementation today; adding another backend is one new file. |
 | `skills/` | Each skill = name, description, pydantic `Params`, async `run()`. The registry auto-discovers skills, validates the model's arguments, and contains errors. Skills get shared resources (DB, HTTP client, clock, settings) through a `SkillContext`. |
-| `scheduler.py` | Polls SQLite for due reminders and DMs them. Never calls the LLM, so reminders arrive even when the GPU PC is off; anything missed while JARVIS was down is sent on restart, marked late. |
+| `scheduler.py` | `periodic()` background loops, and the reminder poller. Nothing here calls the LLM, so it all works when the GPU PC is off; reminders missed while JARVIS was down are sent on restart, marked late. |
+| `monitoring/` | Health checks (each returns ok / problem / unknown) and a `Monitor` that alerts only after N consecutive failures, and only on state changes (down, then recovered with its duration). The gaming PC being switched off counts as "unknown", never as an outage. |
+| `alerts.py` | Single path for alerts: logged to SQLite, sent immediately, or held while muted and delivered as a digest. The mute persists across restarts. |
+| `briefing.py` | Template-built morning briefing; runs once a day, tracked in SQLite. |
 | `memory/` | Async SQLite (WAL mode) with a tiny `PRAGMA user_version` migration system. All timestamps stored in UTC. |
 | `clock.py` | Timezone handling in one place: store in UTC, convert for input/display. Injectable, so tests freeze time. |
 | `config.py` | Typed settings from `.env` via pydantic-settings. Fails fast on missing secrets. |
@@ -157,6 +172,8 @@ settings. Then:
 - [ ] **Phase 2:** skills
   - [x] time awareness, weather, reminders (pushed on time), "remember that…" notes
   - [x] Google Calendar and Google Tasks
-- [ ] **Phase 3:** morning briefing, service-down alerts
+- [ ] **Phase 3:** proactive JARVIS
+  - [x] morning briefing, system/service monitoring, alerts with chat-controlled muting
+  - [ ] voice messages: speech-to-text (Whisper) in, spoken replies (Piper) out
 - [ ] **Phase 4:** deploy to an always-on low-power Linux laptop; Tailscale for remote admin
 - [ ] **Phase 5:** Wake-on-LAN + PC status, Spotify, calendar, voice ("Hey Jarvis")

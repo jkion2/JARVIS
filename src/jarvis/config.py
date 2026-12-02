@@ -63,6 +63,23 @@ class Settings(BaseSettings):
     # --- Scheduler ---
     # How often to check for due reminders, in seconds.
     reminder_poll_seconds: float = Field(default=30.0, gt=0)
+    # Morning briefing time (local, 24h "HH:MM"); empty string disables it.
+    briefing_time: str = Field(default="07:00", pattern=r"^$|^([01]\d|2[0-3]):[0-5]\d$")
+
+    # --- Monitoring ---
+    monitor_interval_seconds: float = Field(default=60.0, ge=10)
+    # Consecutive failures before alerting, so one blip doesn't page you.
+    monitor_fail_threshold: int = Field(default=3, ge=1)
+    router_host: str | None = "192.168.86.1"
+    # Disk to watch: "/" on Linux; set to "C:\\" on Windows.
+    disk_path: str = "/"
+    disk_min_free_percent: float = 10.0
+    memory_max_percent: float = 92.0
+    cpu_max_celsius: float = 85.0
+    # Extra things to watch, as JSON: {"name": "https://url" or "host:port", ...}
+    # e.g. MONITOR_SERVICES={"Plex": "http://192.168.86.20:32400/identity",
+    #                        "NAS": "192.168.86.30:445"}
+    monitor_services: dict[str, str] = Field(default_factory=dict)
 
     # --- Storage / logging ---
     db_path: Path = Path("data/jarvis.db")
