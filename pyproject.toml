@@ -5,6 +5,7 @@ description = "A personal AI assistant you talk to over Discord, powered by a se
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "aiohttp>=3.14.5",
     "aiosqlite>=0.22.1",
     "discord-py>=2.7.1",
     "google-auth-oauthlib>=1.5.0",
@@ -17,6 +18,16 @@ dependencies = [
 
 [project.scripts]
 jarvis = "jarvis.__main__:main"
+
+[project.optional-dependencies]
+voice = [
+    "faster-whisper>=1.2.1",
+    "kokoro-onnx>=0.6.1",
+    # CUDA libraries for Whisper on Windows (Linux uses the system CUDA). 12.4 is the newest
+    # cuBLAS with a Windows wheel.
+    "nvidia-cublas-cu12==12.4.5.8 ; sys_platform == 'win32'",
+    "nvidia-cudnn-cu12>=9,<10 ; sys_platform == 'win32'",
+]
 
 [build-system]
 requires = ["hatchling"]

@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="JARVIS">
+  <meta name="theme-color" content="#05080d">
+  <title>JARVIS</title>
+  <style>
+    :root { --accent: #4cc9f0; --bg: #05080d; --fg: #e6edf3; --muted: #7d8590; }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      background: var(--bg); color: var(--fg);
+      font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      display: flex; flex-direction: column; align-items: center;
+      padding: env(safe-area-inset-top) 16px env(safe-area-inset-bottom);
+      -webkit-user-select: none; user-select: none;
+    }
+    h1 { font-size: 14px; letter-spacing: .35em; color: var(--muted); font-weight: 600; margin: 24px 0 0; }
+    #orb {
+      margin: 6vh 0 16px; width: 180px; height: 180px; border-radius: 50%; border: 0;
+      background: radial-gradient(circle at 50% 45%, #9be7ff 0%, var(--accent) 35%, #0b3954 70%, transparent 72%);
+      box-shadow: 0 0 40px #4cc9f033; cursor: pointer; transition: transform .3s, filter .3s;
+      -webkit-tap-highlight-color: transparent;
+    }
+    body[data-state="idle"] #orb, body[data-state="offline"] #orb { filter: grayscale(.8) brightness(.6); }
+    body[data-state="hearing"] #orb { transform: scale(1.12); }
+    body[data-state="thinking"] #orb { animation: spin 1.2s ease-in-out infinite; }
+    body[data-state="speaking"] #orb { animation: pulse .9s ease-in-out infinite; }
+    @keyframes pulse { 50% { transform: scale(1.08); box-shadow: 0 0 70px #4cc9f066; } }
+    @keyframes spin { 50% { filter: hue-rotate(60deg) brightness(1.2); transform: scale(.95); } }
+    #status { color: var(--muted); min-height: 1.4em; text-align: center; }
+    #log { flex: 1; width: 100%; max-width: 560px; overflow-y: auto; margin: 16px 0; }
+    .line { margin: 8px 0; padding: 8px 12px; border-radius: 14px; max-width: 85%; white-space: pre-wrap; }
+    .user { margin-left: auto; background: #1f6feb33; }
+    .assistant { background: #ffffff0f; }
+    button.secondary {
+      background: #da363333; color: #ff7b72; border: 0; border-radius: 22px;
+      padding: 10px 28px; font-size: 16px; margin-bottom: 16px;
+    }
+    form { display: flex; flex-direction: column; gap: 8px; width: 100%; max-width: 360px; }
+    input { padding: 10px; border-radius: 8px; border: 1px solid #30363d; background: #0d1117; color: var(--fg); font-size: 16px; }
+    form button { padding: 10px; border-radius: 8px; border: 0; background: var(--accent); color: #000; font-size: 16px; }
+  </style>
+</head>
+<body data-state="idle">
+  <h1>JARVIS</h1>
+  <button id="orb" aria-label="Start or interrupt"></button>
+  <div id="status"></div>
+  <form id="token-form" hidden>
+    <span id="token-msg"></span>
+    <label for="token">Access code (DM JARVIS <code>!voice</code> for a link that fills this in)</label>
+    <input id="token" type="password" autocomplete="off" autocapitalize="off">
+    <button type="submit">Connect</button>
+  </form>
+  <div id="log"></div>
+  <button id="end" class="secondary" hidden>End call</button>
+  <script src="/static/app.js"></script>
+</body>
+</html>

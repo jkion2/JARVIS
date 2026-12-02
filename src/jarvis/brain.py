@@ -10,6 +10,7 @@ Only the user message and the final reply are persisted. Intermediate tool calls
 working memory for one turn and would mostly waste context on later turns.
 """
 
+import asyncio
 import logging
 import time
 
@@ -31,6 +32,11 @@ usually on their phone. Their home is {home} (timezone {tz}).
 - Each user message starts with the current local time and the dates of the next 7 days \
 in [brackets]. Use that list to turn weekday names into dates; don't repeat it back.
 """
+
+VOICE_HINT = (
+    "(Live voice call. Use your tools exactly as you normally would, then give the answer "
+    "in one to three short spoken sentences: no Markdown, lists or emoji.)"
+)
 
 NOTES_HEADER = "\nThings the user asked you to remember (use them when relevant):\n"
 
@@ -54,6 +60,8 @@ class Brain:
         self.history_messages = history_messages
         self.max_tool_rounds = max_tool_rounds
         self.system_prompt = SYSTEM_PROMPT.format(home=home, tz=clock.tz.key)
+        # One conversation at a time, so concurrent messages can't interleave their history.
+        self._lock = asyncio.Lock()
 
     async def _system_message(self, user_id: int) -> ChatMessage:
         notes = await self.db.list_notes(user_id)
@@ -62,14 +70,25 @@ class Brain:
             content += NOTES_HEADER + "\n".join(f"#{n.id}: {n.text}" for n in notes)
         return ChatMessage(role="system", content=content)
 
-    async def respond(self, user_id: int, text: str) -> str:
-        """Generate a reply. Raises LLMUnavailableError if the model can't be reached."""
+    async def respond(self, user_id: int, text: str, *, spoken: bool = False) -> str:
+        """Generate a reply. Raises LLMUnavailableError if the model can't be reached.
+
+        `spoken=True` marks a message from a live voice call, so the reply is short and
+        free of formatting that can't be read aloud.
+        """
+        async with self._lock:  # Discord and a voice call may both be talking to JARVIS
+            return await self._respond(user_id, text, spoken)
+
+    async def _respond(self, user_id: int, text: str, spoken: bool) -> str:
         history = await self.db.recent_messages(user_id, self.history_messages)
+        prefix = f"[{self.clock.llm_time_context()}]"
+        if spoken:
+            prefix += f" {VOICE_HINT}"
         messages: list[ChatMessage] = [
             await self._system_message(user_id),
             *(ChatMessage(role=m.role, content=m.content) for m in history),
-            # The timestamp is only added for the model; history stores the raw text.
-            ChatMessage(role="user", content=f"[{self.clock.llm_time_context()}] {text}"),
+            # The prefix is only added for the model; history stores the raw text.
+            ChatMessage(role="user", content=f"{prefix} {text}"),
         ]
         tools = self.skills.specs()
 

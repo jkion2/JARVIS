@@ -4,6 +4,7 @@ import asyncio
 import logging
 import sys
 from datetime import time as Time
+from typing import TYPE_CHECKING
 
 import httpx
 from pydantic import ValidationError
@@ -16,12 +17,16 @@ from jarvis.briefing import BriefingScheduler
 from jarvis.clock import Clock
 from jarvis.config import Settings
 from jarvis.google import GoogleAuth, GoogleClient
+from jarvis.llm import LLMUnavailableError
 from jarvis.llm.ollama_provider import OllamaProvider
 from jarvis.memory import Database
 from jarvis.monitoring import Monitor
 from jarvis.monitoring.setup import build_checks
 from jarvis.scheduler import ReminderScheduler, periodic
 from jarvis.skills import SkillContext, SkillRegistry
+
+if TYPE_CHECKING:
+    from jarvis.voice.server import VoiceServer
 
 log = logging.getLogger("jarvis")
 
@@ -110,18 +115,58 @@ async def run(settings: Settings) -> None:
             if briefing:
                 jobs.append(periodic(briefing.run_once, 30, "briefing"))
 
-            bot = JarvisBot(
-                brain,
-                settings.allowed_user_id,
-                background_jobs=jobs,
-                briefing=briefing,
-                alerts=alerts,
-                monitor=monitor,
-            )
-            async with bot:
-                await bot.start(settings.discord_token.get_secret_value())
+            voice = await start_voice(settings, brain) if settings.voice_enabled else None
+            try:
+                bot = JarvisBot(
+                    brain,
+                    settings.allowed_user_id,
+                    background_jobs=jobs,
+                    briefing=briefing,
+                    alerts=alerts,
+                    monitor=monitor,
+                    voice_link=voice_link(settings),
+                )
+                async with bot:
+                    await bot.start(settings.discord_token.get_secret_value())
+            finally:
+                if voice:
+                    await voice.stop()
     finally:
         await db.close()
+
+
+async def start_voice(settings: Settings, brain: Brain) -> "VoiceServer":
+    """Load the speech models (a few seconds) and start the voice web app."""
+    # Imported here: these need the optional `voice` extra, which the laptop won't have.
+    from jarvis.voice.server import VoiceServer
+    from jarvis.voice.stt import WhisperSTT
+    from jarvis.voice.tts import KokoroTTS
+
+    stt = WhisperSTT(settings.whisper_model, settings.whisper_device, settings.models_dir)
+    tts = KokoroTTS(settings.models_dir, settings.tts_voice, settings.tts_speed)
+    log.info("Loading speech models...")
+    await asyncio.gather(asyncio.to_thread(stt.load), asyncio.to_thread(tts.load))
+
+    async def respond(text: str) -> str:
+        try:
+            return await brain.respond(settings.allowed_user_id, text, spoken=True)
+        except LLMUnavailableError:
+            return "Sorry, my brain is offline right now. The language model isn't responding."
+
+    assert settings.voice_token is not None  # checked by Settings
+    server = VoiceServer(
+        stt, tts, respond, settings.voice_token.get_secret_value(),
+        settings.voice_host, settings.voice_port,
+    )  # fmt: skip
+    await server.start()
+    return server
+
+
+def voice_link(settings: Settings) -> str | None:
+    if not (settings.voice_enabled and settings.voice_public_url and settings.voice_token):
+        return None
+    base = settings.voice_public_url.rstrip("/")
+    return f"{base}/#token={settings.voice_token.get_secret_value()}"
 
 
 def main() -> None:

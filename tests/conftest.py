@@ -75,11 +75,12 @@ class BrokenSkill(Skill):
         raise RuntimeError("boom")
 
 
-def make_settings() -> Settings:
+def make_settings(**overrides: object) -> Settings:
     return Settings(
         _env_file=None,  # type: ignore[call-arg]  # don't read the developer's real .env
         discord_token="test-token",
         allowed_user_id=OWNER,
+        **overrides,
     )
 
 

@@ -4,7 +4,7 @@ A personal AI assistant I talk to from my phone over Discord. It runs on hardwar
 a self-hosted LLM on my GPU PC does the thinking, and Python "skills" let it actually do
 things (set reminders, check the weather, …) instead of only chatting.
 
-> **Status:** Phase 3 in progress: briefing, monitoring and alerts done; voice messages next. See the [roadmap](#roadmap).
+> **Status:** Phase 3 complete (pending on-phone voice testing). Next: deploying to the always-on laptop. See the [roadmap](#roadmap).
 
 ## What it can do
 
@@ -29,8 +29,13 @@ things (set reminders, check the weather, …) instead of only chatting.
   memory, CPU temperature, plus any URLs or `host:port`s listed in `MONITOR_SERVICES`.
   Muted alerts are saved and sent as one digest when the mute ends.
 
+**Live voice calls:** a hands-free web app on my iPhone's home screen. I talk, JARVIS
+answers out loud in a British voice, and I can interrupt it mid-sentence. Same brain,
+skills and conversation history as Discord. Speech is recognized by Whisper on the GPU and
+spoken by Kokoro, both running locally; it's reached privately over Tailscale.
+
 Commands that work even when the LLM is offline: `!help`, `!status`, `!health`, `!briefing`,
-`!reminders`, `!notes`, `!unmute`, `!reset`.
+`!reminders`, `!notes`, `!unmute`, `!voice`, `!reset`.
 
 ## Architecture
 
@@ -60,6 +65,7 @@ Commands that work even when the LLM is offline: `!help`, `!status`, `!health`, 
 | `monitoring/` | Health checks (each returns ok / problem / unknown) and a `Monitor` that alerts only after N consecutive failures, and only on state changes (down, then recovered with its duration). The gaming PC being switched off counts as "unknown", never as an outage. |
 | `alerts.py` | Single path for alerts: logged to SQLite, sent immediately, or held while muted and delivered as a digest. The mute persists across restarts. |
 | `briefing.py` | Template-built morning briefing; runs once a day, tracked in SQLite. |
+| `voice/` | Live voice calls. An aiohttp server streams 16 kHz mic audio in over a WebSocket; an adaptive-noise-floor endpointer finds where each utterance ends; Whisper (large-v3-turbo, CUDA) transcribes; the brain answers in "spoken" mode; Kokoro synthesizes it one sentence at a time so playback starts before the whole reply is rendered. Barge-in: talking over JARVIS stops it, with a higher threshold while it speaks so its own echo doesn't. |
 | `memory/` | Async SQLite (WAL mode) with a tiny `PRAGMA user_version` migration system. All timestamps stored in UTC. |
 | `clock.py` | Timezone handling in one place: store in UTC, convert for input/display. Injectable, so tests freeze time. |
 | `config.py` | Typed settings from `.env` via pydantic-settings. Fails fast on missing secrets. |
@@ -89,6 +95,15 @@ Commands that work even when the LLM is offline: `!help`, `!status`, `!health`, 
   REST wrapper. OAuth access tokens are refreshed with the same async HTTP client, because
   google-auth's built-in refresh is synchronous and would block the event loop. Scopes are
   the minimum needed (calendar events and tasks only).
+- **Voice as my own web app, not Discord voice.** Discord bots can't join DM calls, and
+  receiving audio needs unofficial libraries that break with Discord's voice encryption.
+  A small web app over Tailscale gives full control of the audio pipeline, HTTPS (which
+  iPhones require for the microphone) and no open ports. It also has an access code,
+  compared in constant time.
+- **Measured, not guessed, latency.** `scripts/voice_roundtrip.py` synthesizes a question,
+  streams it in real time through the real server and models, and reports time from
+  "stopped talking" to "first sound". The reply is spoken sentence by sentence, with the
+  first chunk cut at a comma so audio starts sooner.
 - **Graceful degradation.** If the GPU PC is off, JARVIS still answers: it says its brain is
   offline. Reminders and the `!` commands don't need the LLM at all.
 
@@ -122,6 +137,14 @@ uv run python -m jarvis
 3. **Clients → Create client → Desktop app**. Download the JSON to `secrets/google_client.json`.
 4. `uv run python -m jarvis.google.login`, approve access in the browser (click through the
    "unverified app" screen; it's your own app), then restart JARVIS.
+
+### 4. Optional: voice calls (needs an NVIDIA GPU)
+1. `uv sync --extra voice` (Whisper, Kokoro and CUDA libraries; models download on first start).
+2. In `.env`: `VOICE_ENABLED=true` and `VOICE_TOKEN=` a random access code.
+3. Install [Tailscale](https://tailscale.com) on the PC and the phone, turn on **HTTPS
+   certificates** in the admin console (DNS page), then run `tailscale serve --bg 8765`.
+   Put the `https://<pc>.<tailnet>.ts.net` address it prints in `VOICE_PUBLIC_URL`.
+4. Restart JARVIS, DM it `!voice`, open the link in Safari, then **Share → Add to Home Screen**.
 
 DM the bot `!help` to see the commands. Home location and timezone default to Orlando, FL
 (`America/New_York`); change them in `.env`.
@@ -169,11 +192,11 @@ settings. Then:
 
 ## Roadmap
 - [x] **Phase 1:** Discord bot, local LLM chat, conversation memory, user allowlist
-- [ ] **Phase 2:** skills
+- [x] **Phase 2:** skills
   - [x] time awareness, weather, reminders (pushed on time), "remember that…" notes
   - [x] Google Calendar and Google Tasks
-- [ ] **Phase 3:** proactive JARVIS
+- [x] **Phase 3:** proactive JARVIS + voice
   - [x] morning briefing, system/service monitoring, alerts with chat-controlled muting
-  - [ ] voice messages: speech-to-text (Whisper) in, spoken replies (Piper) out
+  - [x] live voice calls from the phone (Whisper + Kokoro, barge-in, over Tailscale)
 - [ ] **Phase 4:** deploy to an always-on low-power Linux laptop; Tailscale for remote admin
-- [ ] **Phase 5:** Wake-on-LAN + PC status, Spotify, calendar, voice ("Hey Jarvis")
+- [ ] **Phase 5:** Wake-on-LAN + PC status, Spotify, "Hey Jarvis" wake word, phone-number calls

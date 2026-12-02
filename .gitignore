@@ -29,3 +29,6 @@ Thumbs.db
 
 # Google OAuth client + token
 secrets/
+
+# Downloaded speech models
+models/

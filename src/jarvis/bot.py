@@ -36,6 +36,7 @@ HELP_TEXT = """\
 `!health` — system and service status
 `!briefing` — send the morning briefing now
 `!unmute` — turn alerts back on
+`!voice` — link to talk to me out loud
 These all work even when my brain is offline. Anything else is a message to me.
 (To mute alerts, just ask: "mute alerts until 7am".)"""
 
@@ -80,6 +81,7 @@ class JarvisBot(discord.Client):
         briefing: BriefingScheduler | None = None,
         alerts: AlertManager | None = None,
         monitor: Monitor | None = None,
+        voice_link: str | None = None,
     ) -> None:
         intents = discord.Intents.default()
         intents.message_content = True
@@ -89,6 +91,7 @@ class JarvisBot(discord.Client):
         self.briefing = briefing
         self.alerts = alerts
         self.monitor = monitor
+        self.voice_link = voice_link
         # One message at a time, so concurrent messages can't interleave their history.
         self._lock = asyncio.Lock()
         self._background_jobs = background_jobs or []
@@ -153,6 +156,13 @@ class JarvisBot(discord.Client):
             else:
                 async with message.channel.typing():
                     await self.briefing.send_now()
+        elif command == "!voice":
+            await message.channel.send(
+                f"🎙️ Tap to talk (keep this link private, it contains your access code):\n"
+                f"{self.voice_link}\nTip: open it in Safari and use Share → Add to Home Screen."
+                if self.voice_link
+                else "Voice isn't set up (VOICE_ENABLED and VOICE_PUBLIC_URL in .env)."
+            )
         elif command == "!unmute":
             if self.alerts:
                 await self.alerts.unmute()

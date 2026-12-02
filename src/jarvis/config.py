@@ -7,7 +7,7 @@ better than discovering a typo'd variable name when the bot first tries to use i
 
 from pathlib import Path
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -81,6 +81,28 @@ class Settings(BaseSettings):
     #                        "NAS": "192.168.86.30:445"}
     monitor_services: dict[str, str] = Field(default_factory=dict)
 
+    # --- Voice (live calls from the phone; needs `uv sync --extra voice` and an NVIDIA GPU) ---
+    voice_enabled: bool = False
+    # Bind to localhost only; `tailscale serve` exposes it over HTTPS to your tailnet.
+    voice_host: str = "127.0.0.1"
+    voice_port: int = 8765
+    # Access code the web app must present. Generate one with:
+    #   uv run python -c "import secrets; print(secrets.token_urlsafe(24))"
+    voice_token: SecretStr | None = None
+    # The https://<pc>.<tailnet>.ts.net address, so `!voice` can DM you a ready-to-open link.
+    voice_public_url: str | None = None
+    whisper_model: str = "large-v3-turbo"
+    whisper_device: str = "cuda"
+    tts_voice: str = "bm_george"
+    tts_speed: float = Field(default=1.05, gt=0.5, lt=2.0)
+    models_dir: Path = Path("models")
+
     # --- Storage / logging ---
     db_path: Path = Path("data/jarvis.db")
     log_level: str = "INFO"
+
+    @model_validator(mode="after")
+    def _voice_needs_token(self) -> "Settings":
+        if self.voice_enabled and not (self.voice_token and self.voice_token.get_secret_value()):
+            raise ValueError("VOICE_ENABLED=true needs VOICE_TOKEN (an access code) in .env")
+        return self
