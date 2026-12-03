@@ -162,6 +162,7 @@ class VoiceServer:
         token: str,
         host: str = "127.0.0.1",
         port: int = 8765,
+        on_call_start: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         if not token:
             raise ValueError("An access token is required")
@@ -172,6 +173,7 @@ class VoiceServer:
         self.host = host
         self.port = port
         self._runner: web.AppRunner | None = None
+        self.on_call_start = on_call_start
 
     def app(self) -> web.Application:
         app = web.Application()
@@ -211,6 +213,9 @@ class VoiceServer:
             await ws.close(code=UNAUTHORIZED, message=b"unauthorized")
             return ws
         log.info("Voice call started")
+        if self.on_call_start:
+            # e.g. load the LLM now, so it's ready by the time the first sentence is spoken
+            asyncio.create_task(self.on_call_start())
         await ws.send_json({"type": "ready", "sample_rate": self.tts.sample_rate})
         await VoiceSession(ws, self.stt, self.tts, self.respond).run()
         log.info("Voice call ended")

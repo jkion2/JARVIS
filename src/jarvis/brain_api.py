@@ -9,8 +9,10 @@ every request needs the shared access code.
 
     POST /respond  {"text": "...", "spoken": true}  ->  {"reply": "..."}
                    503 if the LLM is unreachable, 401 without the right token
+    POST /warmup   load the LLM into GPU memory now (a call just started)  ->  202
 """
 
+import asyncio
 import hmac
 import logging
 
@@ -34,10 +36,12 @@ class BrainAPI:
         self.host = host
         self.port = port
         self._runner: web.AppRunner | None = None
+        self._background: set[asyncio.Task[object]] = set()  # keep references until done
 
     def app(self) -> web.Application:
         app = web.Application(client_max_size=64 * 1024)
         app.router.add_post("/respond", self._respond)
+        app.router.add_post("/warmup", self._warmup)
         return app
 
     async def start(self) -> None:
@@ -50,10 +54,23 @@ class BrainAPI:
         if self._runner:
             await self._runner.cleanup()
 
-    async def _respond(self, request: web.Request) -> web.Response:
+    def _authorized(self, request: web.Request) -> bool:
         auth = request.headers.get("Authorization", "").encode()
-        if not hmac.compare_digest(auth, self._expected):
-            log.warning("Brain API: rejected request without a valid token")
+        if hmac.compare_digest(auth, self._expected):
+            return True
+        log.warning("Brain API: rejected request without a valid token")
+        return False
+
+    async def _warmup(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        task = asyncio.create_task(self.brain.llm.chat([], []))  # an empty chat loads the model
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        return web.json_response({"ok": True}, status=202)
+
+    async def _respond(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
             return web.json_response({"error": "unauthorized"}, status=401)
         try:
             body = await request.json()

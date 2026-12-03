@@ -36,9 +36,17 @@ def _preload_cuda_libraries() -> None:
 class WhisperSTT:
     sample_rate = 16_000
 
-    def __init__(self, model: str, device: str, models_dir: Path, language: str = "en") -> None:
+    def __init__(
+        self,
+        model: str,
+        device: str,
+        models_dir: Path,
+        compute_type: str = "int8_float16",
+        language: str = "en",
+    ) -> None:
         self.model_name = model
         self.device = device
+        self.compute_type = compute_type if device == "cuda" else "int8"
         self.download_root = models_dir / "whisper"
         self.language = language
         self._model = None
@@ -50,11 +58,10 @@ class WhisperSTT:
         import numpy as np
         from faster_whisper import WhisperModel
 
-        compute_type = "float16" if self.device == "cuda" else "int8"
         self._model = WhisperModel(
             self.model_name,
             device=self.device,
-            compute_type=compute_type,
+            compute_type=self.compute_type,
             download_root=str(self.download_root),
         )
         # The first transcription is slow (CUDA kernels compile); do it now, not mid-call.

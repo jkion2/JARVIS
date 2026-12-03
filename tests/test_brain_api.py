@@ -6,10 +6,19 @@ from jarvis.llm import LLMUnavailableError
 from tests.conftest import OWNER
 
 
+class FakeLLM:
+    def __init__(self) -> None:
+        self.warmed = 0
+
+    async def chat(self, messages, tools):
+        self.warmed += 1
+
+
 class FakeBrain:
     def __init__(self, fail: bool = False) -> None:
         self.calls: list[tuple[int, str, bool]] = []
         self.fail = fail
+        self.llm = FakeLLM()
 
     async def respond(self, user_id: int, text: str, *, spoken: bool = False) -> str:
         if self.fail:
@@ -76,3 +85,17 @@ async def test_voice_side_handles_unreachable_and_offline_brain() -> None:
         assert await respond("hello") == "ok"
         assert await respond("offline") == OFFLINE
         assert await respond("unreachable") == UNREACHABLE
+
+
+async def test_warmup_loads_the_llm() -> None:
+    import asyncio
+
+    brain = FakeBrain()
+    client = await client_for(brain)
+    try:
+        assert (await client.post("/warmup")).status == 401
+        assert (await client.post("/warmup", headers=AUTH)).status == 202
+        await asyncio.sleep(0)
+        assert brain.llm.warmed == 1
+    finally:
+        await client.close()

@@ -93,6 +93,8 @@ class Settings(BaseSettings):
     voice_public_url: str | None = None
     whisper_model: str = "large-v3-turbo"
     whisper_device: str = "cuda"
+    # int8_float16 halves Whisper's GPU memory (~1.2 GB instead of 2.3) at near-equal accuracy.
+    whisper_compute_type: str = "int8_float16"
     tts_model: str = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
     # Sampling randomness: lower = steadier pitch and pacing between sentences.
     tts_temperature: float = Field(default=0.7, gt=0.0, le=1.5)

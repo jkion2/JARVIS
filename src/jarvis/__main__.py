@@ -166,7 +166,12 @@ async def start_voice(settings: Settings, brain: Brain) -> "VoiceServer":
     from jarvis.voice.stt import WhisperSTT
     from jarvis.voice.tts import QwenTTS
 
-    stt = WhisperSTT(settings.whisper_model, settings.whisper_device, settings.models_dir)
+    stt = WhisperSTT(
+        settings.whisper_model,
+        settings.whisper_device,
+        settings.models_dir,
+        settings.whisper_compute_type,
+    )
     tts = QwenTTS(settings.tts_model, settings.tts_temperature)
     log.info("Loading speech models...")
     await asyncio.gather(asyncio.to_thread(stt.load), asyncio.to_thread(tts.load))

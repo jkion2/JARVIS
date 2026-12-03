@@ -47,6 +47,10 @@ class QwenTTS:
         self._model.warmup()  # captures the CUDA graphs now rather than mid-call
         for _ in self._generate("Ready."):
             pass
+        # Give back scratch memory from warm-up (~0.6 GB): the GPU is shared with the LLM.
+        import torch
+
+        torch.cuda.empty_cache()
         log.info("Qwen3-TTS ready (%s)", self.model_name)
 
     def _generate(self, text: str):

@@ -85,7 +85,12 @@ async def main() -> None:
             )  # fmt: skip
             brain = Brain(llm, db, SkillRegistry.discover(ctx), clock, home=settings.home_name,
                           history_messages=10, max_tool_rounds=5)  # fmt: skip
-            stt = WhisperSTT(settings.whisper_model, settings.whisper_device, settings.models_dir)
+            stt = WhisperSTT(
+                settings.whisper_model,
+                settings.whisper_device,
+                settings.models_dir,
+                settings.whisper_compute_type,
+            )
             tts = QwenTTS(settings.tts_model, settings.tts_temperature)
             t0 = time.perf_counter()
             await asyncio.gather(asyncio.to_thread(stt.load), asyncio.to_thread(tts.load))

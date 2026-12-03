@@ -41,20 +41,36 @@ def remote_brain(http: httpx.AsyncClient, url: str, token: str):
     return respond
 
 
+def remote_warmup(http: httpx.AsyncClient, url: str, token: str):
+    async def warmup() -> None:
+        try:
+            await http.post(
+                f"{url.rstrip('/')}/warmup", headers={"Authorization": f"Bearer {token}"}
+            )
+        except httpx.HTTPError as exc:
+            log.warning("Brain warm-up failed: %s", exc)
+
+    return warmup
+
+
 async def run(settings: Settings) -> None:
     if not (settings.brain_url and settings.brain_api_token and settings.voice_token):
         sys.exit("Voice-only mode needs BRAIN_URL, BRAIN_API_TOKEN and VOICE_TOKEN in .env")
-    stt = WhisperSTT(settings.whisper_model, settings.whisper_device, settings.models_dir)
+    stt = WhisperSTT(
+        settings.whisper_model,
+        settings.whisper_device,
+        settings.models_dir,
+        settings.whisper_compute_type,
+    )
     tts = QwenTTS(settings.tts_model, settings.tts_temperature)
     log.info("Loading speech models...")
     await asyncio.gather(asyncio.to_thread(stt.load), asyncio.to_thread(tts.load))
     async with httpx.AsyncClient(timeout=settings.ollama_timeout) as http:
-        respond = remote_brain(
-            http, settings.brain_url, settings.brain_api_token.get_secret_value()
-        )
+        brain_token = settings.brain_api_token.get_secret_value()
         server = VoiceServer(
-            stt, tts, respond, settings.voice_token.get_secret_value(),
-            settings.voice_host, settings.voice_port,
+            stt, tts, remote_brain(http, settings.brain_url, brain_token),
+            settings.voice_token.get_secret_value(), settings.voice_host, settings.voice_port,
+            on_call_start=remote_warmup(http, settings.brain_url, brain_token),
         )  # fmt: skip
         await server.start()
         log.info("Voice-only mode: brain at %s", settings.brain_url)
