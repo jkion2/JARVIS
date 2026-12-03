@@ -115,7 +115,19 @@ async def run(settings: Settings) -> None:
             if briefing:
                 jobs.append(periodic(briefing.run_once, 30, "briefing"))
 
-            voice = await start_voice(settings, brain) if settings.voice_enabled else None
+            voice = None
+            if settings.voice_enabled:
+                # Voice is an add-on: if it can't start, Discord, reminders and alerts still run.
+                try:
+                    voice = await start_voice(settings, brain)
+                except ImportError as exc:
+                    log.error(
+                        "Voice disabled: its packages aren't installed (%s). "
+                        "Run: uv sync --extra voice",
+                        exc,
+                    )
+                except Exception:
+                    log.exception("Voice disabled: failed to start")
             try:
                 bot = JarvisBot(
                     brain,

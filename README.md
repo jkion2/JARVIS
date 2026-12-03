@@ -151,6 +151,7 @@ DM the bot `!help` to see the commands. Home location and timezone default to Or
 
 ### Development
 ```bash
+uv sync --extra voice         # note: a plain `uv sync` removes the voice packages
 uv run python -m pytest       # tests (no Discord or Ollama needed; the LLM is faked)
 uv run ruff check . && uv run ruff format .
 uv run python scripts/compare_models.py [model ...]   # benchmark models' tool calling
