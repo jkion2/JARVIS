@@ -1,0 +1,24 @@
+# systemd *user* service for the always-on server: starts at boot, restarts on crash.
+#   cp deploy/jarvis.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now jarvis
+#   sudo loginctl enable-linger $USER    # run without anyone logged in
+# Logs: journalctl --user -u jarvis -f
+[Unit]
+Description=JARVIS personal assistant
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/JARVIS
+# The venv's Python directly (not `uv run`): no dependency resolution or network at boot.
+ExecStart=%h/JARVIS/.venv/bin/python -m jarvis
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+# Budget for a 4 GB laptop; systemd restarts JARVIS if it ever leaks past this.
+MemoryHigh=400M
+MemoryMax=600M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

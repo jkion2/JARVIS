@@ -13,6 +13,7 @@ from jarvis import __version__
 from jarvis.alerts import AlertManager
 from jarvis.bot import JarvisBot
 from jarvis.brain import Brain
+from jarvis.brain_api import BrainAPI
 from jarvis.briefing import BriefingScheduler
 from jarvis.clock import Clock
 from jarvis.config import Settings
@@ -128,6 +129,15 @@ async def run(settings: Settings) -> None:
                     )
                 except Exception:
                     log.exception("Voice disabled: failed to start")
+            brain_api = None
+            if settings.brain_api_token:  # the voice server runs on another machine
+                brain_api = BrainAPI(
+                    brain,
+                    settings.allowed_user_id,
+                    settings.brain_api_token.get_secret_value(),
+                    port=settings.brain_api_port,
+                )
+                await brain_api.start()
             try:
                 bot = JarvisBot(
                     brain,
@@ -143,6 +153,8 @@ async def run(settings: Settings) -> None:
             finally:
                 if voice:
                     await voice.stop()
+                if brain_api:
+                    await brain_api.stop()
     finally:
         await db.close()
 
@@ -175,7 +187,8 @@ async def start_voice(settings: Settings, brain: Brain) -> "VoiceServer":
 
 
 def voice_link(settings: Settings) -> str | None:
-    if not (settings.voice_enabled and settings.voice_public_url and settings.voice_token):
+    # The voice server may run on another machine, so this doesn't check VOICE_ENABLED.
+    if not (settings.voice_public_url and settings.voice_token):
         return None
     base = settings.voice_public_url.rstrip("/")
     return f"{base}/#token={settings.voice_token.get_secret_value()}"

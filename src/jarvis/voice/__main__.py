@@ -1,0 +1,84 @@
+"""Voice-only mode for the GPU PC: `uv run python -m jarvis.voice`.
+
+Runs speech recognition and synthesis here, and sends what you say to the brain on the
+always-on server (BRAIN_URL), so phone calls and Discord share one memory.
+"""
+
+import asyncio
+import logging
+import sys
+
+import httpx
+from pydantic import ValidationError
+
+from jarvis.config import Settings
+from jarvis.voice.server import VoiceServer
+from jarvis.voice.stt import WhisperSTT
+from jarvis.voice.tts import KokoroTTS
+
+log = logging.getLogger("jarvis.voice")
+
+UNREACHABLE = "I can't reach my home server right now, so I can't think. Check that it's on."
+OFFLINE = "My brain is offline right now. The language model on your PC isn't responding."
+
+
+def remote_brain(http: httpx.AsyncClient, url: str, token: str):
+    async def respond(text: str) -> str:
+        try:
+            resp = await http.post(
+                f"{url.rstrip('/')}/respond",
+                json={"text": text, "spoken": True},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        except httpx.HTTPError as exc:
+            log.warning("Brain unreachable: %s", exc)
+            return UNREACHABLE
+        if resp.status_code == 503:
+            return OFFLINE
+        resp.raise_for_status()
+        return str(resp.json()["reply"])
+
+    return respond
+
+
+async def run(settings: Settings) -> None:
+    if not (settings.brain_url and settings.brain_api_token and settings.voice_token):
+        sys.exit("Voice-only mode needs BRAIN_URL, BRAIN_API_TOKEN and VOICE_TOKEN in .env")
+    stt = WhisperSTT(settings.whisper_model, settings.whisper_device, settings.models_dir)
+    tts = KokoroTTS(settings.models_dir, settings.tts_voice, settings.tts_speed)
+    log.info("Loading speech models...")
+    await asyncio.gather(asyncio.to_thread(stt.load), asyncio.to_thread(tts.load))
+    async with httpx.AsyncClient(timeout=settings.ollama_timeout) as http:
+        respond = remote_brain(
+            http, settings.brain_url, settings.brain_api_token.get_secret_value()
+        )
+        server = VoiceServer(
+            stt, tts, respond, settings.voice_token.get_secret_value(),
+            settings.voice_host, settings.voice_port,
+        )  # fmt: skip
+        await server.start()
+        log.info("Voice-only mode: brain at %s", settings.brain_url)
+        try:
+            await asyncio.Event().wait()  # run until Ctrl+C
+        finally:
+            await server.stop()
+
+
+def main() -> None:
+    try:
+        settings = Settings()  # type: ignore[call-arg]
+    except ValidationError as exc:
+        sys.exit(f"Configuration error - check your .env file:\n{exc}")
+    logging.basicConfig(
+        level=settings.log_level.upper(),
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    try:
+        asyncio.run(run(settings))
+    except KeyboardInterrupt:
+        log.info("Shutting down")
+
+
+if __name__ == "__main__":
+    main()

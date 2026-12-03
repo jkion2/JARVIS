@@ -97,6 +97,13 @@ class Settings(BaseSettings):
     tts_speed: float = Field(default=1.05, gt=0.5, lt=2.0)
     models_dir: Path = Path("models")
 
+    # --- Brain API (when the voice server runs on a different machine than the brain) ---
+    # On the brain's machine: set a token to start the API (localhost; publish it with
+    # `tailscale serve`). On the voice machine: the same token plus the brain's URL.
+    brain_api_token: SecretStr | None = None
+    brain_api_port: int = 8766
+    brain_url: str | None = None
+
     # --- Storage / logging ---
     db_path: Path = Path("data/jarvis.db")
     log_level: str = "INFO"
