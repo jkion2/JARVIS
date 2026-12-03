@@ -24,8 +24,9 @@ jarvis = "jarvis.__main__:main"
 voice = [
     "faster-qwen3-tts>=0.5.4",
     "faster-whisper>=1.2.1",
-    # Pinned: faster-qwen3-tts needs >=5.15, and 5.24 breaks its tokenizer.
+    # Whisper's engine (CTranslate2) is built for CUDA 12; PyTorch now ships CUDA 13.
     "nvidia-cublas-cu12>=12.9.3.13 ; sys_platform == 'linux'",
+    # Pinned: faster-qwen3-tts needs >=5.15, and 5.24 breaks its tokenizer.
     "transformers==5.15.1",
 ]
 
