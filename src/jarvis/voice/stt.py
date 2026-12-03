@@ -1,11 +1,11 @@
 """Speech-to-text with faster-whisper (Whisper large-v3-turbo on the GPU)."""
 
 import asyncio
+import ctypes
+import glob
 import importlib.util
 import logging
 import os
-import sys
-import types
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -14,29 +14,23 @@ log = logging.getLogger(__name__)
 HALLUCINATIONS = {"thank you.", "thanks for watching!", "you", "bye.", "."}
 
 
-def _prepare_windows() -> None:
-    """Windows-only setup before importing faster-whisper.
+def _preload_cuda_libraries() -> None:
+    """Make cuBLAS and cuDNN findable for CTranslate2 (Whisper's engine).
 
-    * CUDA: cuBLAS/cuDNN come from NVIDIA's pip packages; Windows has to be told where
-      their DLLs are.
-    * PyAV: faster-whisper imports it to decode audio files. We pass raw PCM so it's never
-      used, and Smart App Control blocks one of its DLLs, so stand in an empty module.
+    PyTorch (installed for the TTS model) already ships them as NVIDIA pip packages, so
+    load those instead of requiring a system-wide CUDA install.
     """
-    if sys.platform != "win32":
+    spec = importlib.util.find_spec("nvidia")
+    if not spec or not spec.submodule_search_locations:
         return
-    for pkg in ("nvidia.cublas", "nvidia.cudnn"):
-        spec = importlib.util.find_spec(pkg)
-        if spec and spec.submodule_search_locations:
-            bin_dir = os.path.join(next(iter(spec.submodule_search_locations)), "bin")
-            if os.path.isdir(bin_dir):
-                os.add_dll_directory(bin_dir)
-                os.environ["PATH"] = bin_dir + os.pathsep + os.environ["PATH"]
-    try:
-        import av  # noqa: F401
-    except ImportError:
-        for name in [m for m in sys.modules if m == "av" or m.startswith("av.")]:
-            del sys.modules[name]
-        sys.modules["av"] = types.ModuleType("av")
+    root = next(iter(spec.submodule_search_locations))
+    for pattern in ("cublas/lib/libcublasLt.so.*", "cublas/lib/libcublas.so.*",
+                    "cudnn/lib/libcudnn*.so.*"):  # fmt: skip
+        for lib in sorted(glob.glob(os.path.join(root, pattern))):
+            try:
+                ctypes.CDLL(lib, mode=ctypes.RTLD_GLOBAL)
+            except OSError:
+                log.debug("Could not preload %s", lib)
 
 
 class WhisperSTT:
@@ -52,7 +46,7 @@ class WhisperSTT:
 
     def load(self) -> None:
         """Load the model (downloads ~1.6 GB the first time) and warm up the GPU."""
-        _prepare_windows()
+        _preload_cuda_libraries()
         import numpy as np
         from faster_whisper import WhisperModel
 

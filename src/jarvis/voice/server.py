@@ -8,7 +8,7 @@ Protocol (one WebSocket per call):
                    text   {"type": "state", "state": "listening|hearing|thinking"}
                    text   {"type": "transcript", "role": "user|assistant", "text": "..."}
                    text   {"type": "interrupt"}                    stop playing now (barge-in)
-                   binary 24 kHz 16-bit mono PCM, one sentence per message
+                   binary 24 kHz 16-bit mono PCM, streamed in chunks of ~0.7 s
 
 Security: binds to localhost and is reached only through `tailscale serve` (HTTPS, your
 devices only), plus an access code checked in constant time.
@@ -19,7 +19,8 @@ import hmac
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -43,7 +44,9 @@ class SpeechToText(Protocol):
 class TextToSpeech(Protocol):
     sample_rate: int
 
-    async def synthesize(self, text: str) -> bytes: ...
+    def stream(self, text: str) -> AsyncIterator[bytes]:
+        """16-bit mono PCM chunks, yielded as soon as each is ready."""
+        ...
 
 
 class VoiceSession:
@@ -118,15 +121,19 @@ class VoiceSession:
             reply = await asyncio.shield(reply_task)
             t_llm = time.perf_counter() - t0 - t_stt
             await self._send({"type": "transcript", "role": "assistant", "text": reply})
-            for i, sentence in enumerate(split_sentences(speakable(reply))):
-                audio_out = await self.tts.synthesize(sentence)
-                if i == 0:
-                    log.info(
-                        "Voice timing: speech-to-text %.2fs, brain %.2fs, first sentence %.2fs",
-                        t_stt, t_llm, time.perf_counter() - t0 - t_stt - t_llm,
-                    )  # fmt: skip
-                async with self._send_lock:
-                    await self.ws.send_bytes(audio_out)
+            first = True
+            for sentence in split_sentences(speakable(reply)):
+                # aclosing: if the user interrupts, stop generating right away (frees the GPU).
+                async with aclosing(self.tts.stream(sentence)) as chunks:
+                    async for audio_out in chunks:
+                        if first:
+                            first = False
+                            log.info(
+                                "Voice timing: STT %.2fs, brain %.2fs, first sound %.2fs",
+                                t_stt, t_llm, time.perf_counter() - t0 - t_stt - t_llm,
+                            )  # fmt: skip
+                        async with self._send_lock:
+                            await self.ws.send_bytes(audio_out)
             await self._send({"type": "state", "state": "listening"})
         except asyncio.CancelledError:
             raise

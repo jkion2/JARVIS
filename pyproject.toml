@@ -20,13 +20,12 @@ dependencies = [
 jarvis = "jarvis.__main__:main"
 
 [project.optional-dependencies]
+# Live voice: Linux/WSL with an NVIDIA GPU (Windows Smart App Control blocks PyTorch).
 voice = [
+    "faster-qwen3-tts>=0.5.4",
     "faster-whisper>=1.2.1",
-    "kokoro-onnx>=0.6.1",
-    # CUDA libraries for Whisper on Windows (Linux uses the system CUDA). 12.4 is the newest
-    # cuBLAS with a Windows wheel.
-    "nvidia-cublas-cu12==12.4.5.8 ; sys_platform == 'win32'",
-    "nvidia-cudnn-cu12>=9,<10 ; sys_platform == 'win32'",
+    # Pinned: faster-qwen3-tts needs >=5.15, and 5.24 breaks its tokenizer.
+    "transformers==5.15.1",
 ]
 
 [build-system]

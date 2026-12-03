@@ -93,8 +93,9 @@ class Settings(BaseSettings):
     voice_public_url: str | None = None
     whisper_model: str = "large-v3-turbo"
     whisper_device: str = "cuda"
-    tts_voice: str = "bm_george"
-    tts_speed: float = Field(default=1.05, gt=0.5, lt=2.0)
+    tts_model: str = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+    # Sampling randomness: lower = steadier pitch and pacing between sentences.
+    tts_temperature: float = Field(default=0.7, gt=0.0, le=1.5)
     models_dir: Path = Path("models")
 
     # --- Brain API (when the voice server runs on a different machine than the brain) ---

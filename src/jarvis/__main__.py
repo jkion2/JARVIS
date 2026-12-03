@@ -164,10 +164,10 @@ async def start_voice(settings: Settings, brain: Brain) -> "VoiceServer":
     # Imported here: these need the optional `voice` extra, which the laptop won't have.
     from jarvis.voice.server import VoiceServer
     from jarvis.voice.stt import WhisperSTT
-    from jarvis.voice.tts import KokoroTTS
+    from jarvis.voice.tts import QwenTTS
 
     stt = WhisperSTT(settings.whisper_model, settings.whisper_device, settings.models_dir)
-    tts = KokoroTTS(settings.models_dir, settings.tts_voice, settings.tts_speed)
+    tts = QwenTTS(settings.tts_model, settings.tts_temperature)
     log.info("Loading speech models...")
     await asyncio.gather(asyncio.to_thread(stt.load), asyncio.to_thread(tts.load))
 

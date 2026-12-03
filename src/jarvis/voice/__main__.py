@@ -14,7 +14,7 @@ from pydantic import ValidationError
 from jarvis.config import Settings
 from jarvis.voice.server import VoiceServer
 from jarvis.voice.stt import WhisperSTT
-from jarvis.voice.tts import KokoroTTS
+from jarvis.voice.tts import QwenTTS
 
 log = logging.getLogger("jarvis.voice")
 
@@ -45,7 +45,7 @@ async def run(settings: Settings) -> None:
     if not (settings.brain_url and settings.brain_api_token and settings.voice_token):
         sys.exit("Voice-only mode needs BRAIN_URL, BRAIN_API_TOKEN and VOICE_TOKEN in .env")
     stt = WhisperSTT(settings.whisper_model, settings.whisper_device, settings.models_dir)
-    tts = KokoroTTS(settings.models_dir, settings.tts_voice, settings.tts_speed)
+    tts = QwenTTS(settings.tts_model, settings.tts_temperature)
     log.info("Loading speech models...")
     await asyncio.gather(asyncio.to_thread(stt.load), asyncio.to_thread(tts.load))
     async with httpx.AsyncClient(timeout=settings.ollama_timeout) as http:

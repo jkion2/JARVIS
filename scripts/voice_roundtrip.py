@@ -2,7 +2,7 @@
 
 Usage:  uv run python scripts/voice_roundtrip.py ["question" ...]
 
-Kokoro speaks each question, the audio is streamed in real time over the WebSocket exactly
+The TTS model speaks each question, the audio is streamed in real time over the WebSocket exactly
 like the phone does, and the script reports what Whisper heard, what JARVIS answered, and
 the latency that matters: from the moment you stop talking to the first sound of the reply.
 Uses a throwaway in-memory database, so your real history isn't touched.
@@ -26,7 +26,7 @@ from jarvis.memory import Database
 from jarvis.skills import SkillContext, SkillRegistry
 from jarvis.voice.server import VoiceServer
 from jarvis.voice.stt import WhisperSTT
-from jarvis.voice.tts import KokoroTTS
+from jarvis.voice.tts import QwenTTS
 from jarvis.voice.vad import FRAME_BYTES
 
 QUESTIONS = ["What time is it?", "Do I need an umbrella today?", "Tell me a fun fact about owls."]
@@ -86,7 +86,7 @@ async def main() -> None:
             brain = Brain(llm, db, SkillRegistry.discover(ctx), clock, home=settings.home_name,
                           history_messages=10, max_tool_rounds=5)  # fmt: skip
             stt = WhisperSTT(settings.whisper_model, settings.whisper_device, settings.models_dir)
-            tts = KokoroTTS(settings.models_dir, settings.tts_voice, settings.tts_speed)
+            tts = QwenTTS(settings.tts_model, settings.tts_temperature)
             t0 = time.perf_counter()
             await asyncio.gather(asyncio.to_thread(stt.load), asyncio.to_thread(tts.load))
             print(f"models loaded in {time.perf_counter() - t0:.1f}s")
@@ -99,12 +99,9 @@ async def main() -> None:
             server = VoiceServer(stt, tts, respond, token, "127.0.0.1", PORT)
             await server.start()
             try:
-                # A different voice for "you" than JARVIS's, like a real second speaker.
-                user_voice = KokoroTTS(settings.models_dir, "af_heart", 1.0)
-                user_voice.load()
                 for question in sys.argv[1:] or QUESTIONS:
                     print(f'\nYou say: "{question}"')
-                    speech = to_16k(await user_voice.synthesize(question))
+                    speech = to_16k(b"".join([c async for c in tts.stream(question)]))
                     await ask(f"ws://127.0.0.1:{PORT}/ws", token, speech)
             finally:
                 await server.stop()

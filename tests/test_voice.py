@@ -106,8 +106,8 @@ class FakeSTT:
 class FakeTTS:
     sample_rate = 24_000
 
-    async def synthesize(self, text: str) -> bytes:
-        return text.encode()  # stands in for audio so the test can read it
+    async def stream(self, text: str):
+        yield text.encode()  # stands in for audio so the test can read it
 
 
 async def connect(respond):
@@ -212,11 +212,3 @@ def test_settings_require_token_when_voice_enabled() -> None:
     with pytest.raises(ValidationError, match="VOICE_TOKEN"):
         make_settings(voice_enabled=True)
     assert make_settings(voice_enabled=True, voice_token="x").voice_enabled
-
-
-def test_first_chunk_is_cut_at_a_comma_so_speech_starts_sooner() -> None:
-    text = "Owls have no external ears, but their facial feathers act like satellite dishes."
-    assert split_sentences(text) == [
-        "Owls have no external ears,",
-        "but their facial feathers act like satellite dishes.",
-    ]
