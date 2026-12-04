@@ -287,9 +287,19 @@ function sendVoice(msg) {
 }
 
 function say(text) {
-  // Spoken by the PC; if voice isn't up, the greeting is still in the conversation.
-  if (voice.online && !voice.muted) sendVoice({ type: "say", text });
+  // Spoken by the PC. Voice may still be connecting (JARVIS just opened): hold it a minute.
+  if (voice.muted) return;
+  if (voice.online) return sendVoice({ type: "say", text });
+  voice.pendingSay = { text, until: Date.now() + 60_000 };
 }
+
+// While the JARVIS window is in front, sir is talking to JARVIS: no wake word needed.
+function sendAttention() {
+  sendVoice({ type: "attention", on: document.visibilityState === "visible" && document.hasFocus() });
+}
+window.addEventListener("focus", sendAttention);
+window.addEventListener("blur", sendAttention);
+document.addEventListener("visibilitychange", sendAttention);
 
 function playPcm(buffer) {
   const ctx = voice.ctx;
@@ -418,6 +428,10 @@ function connectVoice() {
     if (msg.type === "ready") {
       voice.rate = msg.sample_rate;
       voice.online = true;
+      sendAttention();
+      const held = voice.pendingSay;
+      voice.pendingSay = null;
+      if (held && Date.now() < held.until) say(held.text);
     } else if (msg.type === "state") {
       voice.server = msg.state;
     } else if (msg.type === "engaged") {

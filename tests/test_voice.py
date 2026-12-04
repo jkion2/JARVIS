@@ -359,3 +359,26 @@ async def test_ambient_mute_command_mutes_without_answering() -> None:
 )
 def test_is_mute_command(text: str, mute: bool) -> None:
     assert is_mute_command(text) is mute
+
+
+async def test_ambient_no_wake_word_while_the_window_is_in_front() -> None:
+    heard: list[str] = []
+
+    async def respond(text: str) -> str:
+        heard.append(text)
+        return "Certainly, sir."
+
+    client, ws = await ambient_client(["what's my day like", "and tomorrow?"], respond, 0.3)
+    try:
+        await ws.send_json({"type": "attention", "on": True})
+        assert await ws.receive_json(timeout=2) == {"type": "engaged", "engaged": True}
+        await utter(ws)  # no "JARVIS" needed
+        await drain(ws, listening)
+        await asyncio.sleep(0.5)  # longer than the engaged minute (0.3 s here)
+        await utter(ws)  # still in front: still listening
+        await drain(ws, listening)
+        assert heard == ["what's my day like", "and tomorrow?"]
+        await ws.send_json({"type": "attention", "on": False})
+        await drain(ws, lambda m: m == {"type": "engaged", "engaged": False})  # after the grace
+    finally:
+        await client.close()

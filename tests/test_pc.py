@@ -33,7 +33,9 @@ class FakePC:
     def answer(self, op: str, params: dict[str, Any]) -> dict[str, Any]:
         self.calls.append((op, params))
         if op == "projects":
-            return {"ok": True, "result": [{"name": n} for n in ["JARVIS", *params["include"]]]}
+            names = ["JARVIS", *params["include"]]
+            blank = {"branch": "main", "uncommitted_files": 0, "last_commit": "", "running": []}
+            return {"ok": True, "result": [{"name": n, **blank} for n in names]}
         if op == "screenshot":
             return {
                 "ok": True,
@@ -146,3 +148,17 @@ def test_action_params_need_their_details() -> None:
         ActionParams(action="run", project="kalshi-bot")
     with pytest.raises(ValueError):
         ActionParams(action="stop")
+
+
+def test_projects_read_as_separate_plain_lines() -> None:
+    text = pc_skills.describe_projects([
+        {"name": "JARVIS", "branch": "main", "uncommitted_files": 0,
+         "last_commit": "Hub (9 minutes ago)",
+         "running": [{"name": "python.exe", "cpu": 2.0, "ram_mb": 300}] * 2},
+        {"name": "kalshi-bot", "branch": "main", "uncommitted_files": 16,
+         "last_commit": "filter markets (8 months ago)", "running": []},
+    ])  # fmt: skip
+    assert "- JARVIS: branch main; no uncommitted files; last commit: Hub (9 minutes ago); " \
+        "running: 2 processes (python.exe x2), 4% CPU, 600 MB RAM." in text  # fmt: skip
+    assert "- kalshi-bot: branch main; 16 uncommitted files; " \
+        "last commit: filter markets (8 months ago); not running." in text  # fmt: skip

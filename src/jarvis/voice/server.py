@@ -5,6 +5,8 @@ Protocol (one WebSocket per call):
                    binary 16 kHz 16-bit mono PCM from the mic, continuously
                    text   {"type": "playback", "playing": bool}    is the phone speaking?
                    text   {"type": "say", "text": "..."}            speak this (e.g. a greeting)
+                   text   {"type": "attention", "on": bool}       ambient: the JARVIS window is
+                                                                   in front, so no wake word
   server → client  text   {"type": "ready", "sample_rate": 24000}
                    text   {"type": "state", "state": "listening|hearing|thinking"}
                    text   {"type": "transcript", "role": "user|assistant", "text": "...",
@@ -109,6 +111,7 @@ class VoiceSession:
         self.engage_seconds = engage_seconds
         self._engaged_until = 0.0
         self._expiry: asyncio.Task[None] | None = None
+        self._attention = False  # sir has the JARVIS window in front
 
     async def run(self) -> None:
         try:
@@ -125,6 +128,8 @@ class VoiceSession:
     def _on_control(self, msg: dict[str, Any]) -> None:
         if msg.get("type") == "playback":
             self.vad.assistant_speaking = bool(msg.get("playing"))
+        elif msg.get("type") == "attention" and self.ambient:
+            asyncio.create_task(self._set_attention(bool(msg.get("on"))))
         elif msg.get("type") == "say" and str(msg.get("text", "")).strip():
             prev = self._turn
             self._turn = asyncio.create_task(self._say(str(msg["text"]).strip(), prev))
@@ -133,7 +138,17 @@ class VoiceSession:
 
     @property
     def engaged(self) -> bool:
-        return not self.ambient or time.monotonic() < self._engaged_until
+        return not self.ambient or self._attention or time.monotonic() < self._engaged_until
+
+    async def _set_attention(self, on: bool) -> None:
+        if on == self._attention:
+            return
+        was = self.engaged
+        self._attention = on
+        if on and not was:
+            await self._send({"type": "engaged", "engaged": True})
+        elif not on and was:
+            await self._engage()  # switched away mid-conversation: the usual minute's grace
 
     async def _engage(self) -> None:
         was = self.engaged
@@ -151,7 +166,8 @@ class VoiceSession:
     async def _disengage(self) -> None:
         if self._engaged_until:
             self._engaged_until = 0.0
-            await self._send({"type": "engaged", "engaged": False})
+            if not self._attention:
+                await self._send({"type": "engaged", "engaged": False})
 
     async def _on_audio(self, data: bytes) -> None:
         self._pending += data

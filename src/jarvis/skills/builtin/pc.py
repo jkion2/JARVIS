@@ -12,6 +12,7 @@ import base64
 import json
 import re
 import time
+from collections import Counter
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -37,6 +38,31 @@ _pending: dict[str, Any] = {}
 
 def _compact(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def running_summary(procs: list[dict[str, Any]]) -> str:
+    """'not running', or a count, the main program names, and total CPU/RAM."""
+    if not procs:
+        return "not running"
+    names = Counter(p["name"] for p in procs).most_common(4)
+    named = ", ".join(f"{n} x{c}" if c > 1 else n for n, c in names)
+    cpu = sum(p["cpu"] for p in procs)
+    ram = sum(p["ram_mb"] for p in procs)
+    return f"running: {len(procs)} processes ({named}), {cpu:.0f}% CPU, {ram} MB RAM"
+
+
+def describe_projects(projects: list[dict[str, Any]]) -> str:
+    if not projects:
+        return "No projects found in Documents."
+    lines = []
+    for p in projects:
+        changes = p["uncommitted_files"]
+        lines.append(
+            f"- {p['name']}: branch {p['branch'] or '?'}; "
+            f"{changes or 'no'} uncommitted file{'' if changes == 1 else 's'}; "
+            f"last commit: {p['last_commit'] or 'none'}; {running_summary(p['running'])}."
+        )
+    return "Sir's projects (each line is a separate project):\n" + "\n".join(lines)
 
 
 class PCSkill(Skill):
@@ -80,7 +106,7 @@ class ListProjects(PCSkill):
 
     async def run(self, params: NoParams) -> str:
         result, error = await self.ask("projects", projects=True)
-        return error or _compact(result)
+        return error or describe_projects(result)
 
 
 class ProjectParams(BaseModel):
@@ -97,7 +123,10 @@ class ProjectDetails(PCSkill):
 
     async def run(self, params: ProjectParams) -> str:
         result, error = await self.ask("project", projects=True, name=params.project)
-        return error or _compact(result)
+        if error:
+            return error
+        result["running"] = running_summary(result["running"])
+        return _compact(result)
 
 
 class ListFilesParams(ProjectParams):

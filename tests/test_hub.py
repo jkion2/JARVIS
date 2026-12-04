@@ -207,3 +207,8 @@ def test_magic_packet() -> None:
     assert parse_mac("34:1b:22:86:3c:e6") == bytes.fromhex("341b22863ce6")
     with pytest.raises(ValueError):
         parse_mac("not-a-mac")
+
+
+async def test_the_app_opening_greets_once(hub: Hub) -> None:
+    assert (await hub.presence("launch") or "").startswith("Good ")
+    assert await hub.presence("logon") is None  # sign-in and the app opening: one greeting

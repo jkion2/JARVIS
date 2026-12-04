@@ -6,6 +6,7 @@ import json
 import logging
 import sys
 import threading
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -235,8 +236,27 @@ class App:
 
         edgechromium.EdgeChrome.on_webview_ready = on_ready
 
+    def announce_launch(self) -> None:
+        """Tell the hub JARVIS just opened, so it greets sir (the hub skips repeats)."""
+        import urllib.request
+
+        url, token = self.agent
+        request = urllib.request.Request(
+            f"{url}/hub/api/presence",
+            data=b'{"event": "launch"}',
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        )
+        for _ in range(12):  # right after sign-in the network may not be up yet
+            try:
+                urllib.request.urlopen(request, timeout=10).close()
+                return
+            except OSError:
+                time.sleep(5)
+        log.warning("Couldn't tell the hub JARVIS opened")
+
     def run(self) -> None:
         self.allow_hub_permissions()
+        threading.Thread(target=self.announce_launch, daemon=True, name="launch").start()
         if self.agent:  # sir's projects, the screen and actions, for the brain on the laptop
             from jarvis.pc import agent
 

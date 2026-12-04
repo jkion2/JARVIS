@@ -31,7 +31,7 @@ GREETED_KEY = "hub_greeted_at"
 OWN_WAKE_WINDOW = timedelta(minutes=3)  # a resume this soon after our wake signal is ours
 DEDUPE = timedelta(minutes=2)  # resume + unlock a few seconds apart = one greeting
 UNDELIVERED_TTL = timedelta(minutes=5)  # hold a greeting this long for the window to open
-PRESENCE_EVENTS = ("resume", "logon", "unlock")
+PRESENCE_EVENTS = ("resume", "logon", "unlock", "launch")  # launch: the JARVIS app opened
 
 
 @dataclass
