@@ -271,6 +271,8 @@ function renderVoice() {
   $("voice-label").textContent = VOICE_LABELS[s];
   $("mute").hidden = !voice.wanted;
   $("mute").setAttribute("aria-pressed", String(voice.muted));
+  $("mute").title = voice.muted ? "Muted: click to listen again" : "Stop listening";
+  $("mic-select").hidden = !voice.wanted || $("mic-select").options.length === 0;
 }
 
 function setPlaying(value) {
@@ -331,21 +333,17 @@ async function startVoice() {
     voice.outLevel.fftSize = 1024;
     voice.out = voice.outLevel;
     voice.outLevel.connect(voice.ctx.destination);
-    voice.stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
-    });
     await voice.ctx.audioWorklet.addModule("/hub/voice/mic-worklet.js");
-    const mic = new AudioWorkletNode(voice.ctx, "mic", { processorOptions: { targetRate: 16000 } });
-    mic.port.onmessage = (e) => {
+    voice.mic = new AudioWorkletNode(voice.ctx, "mic", { processorOptions: { targetRate: 16000 } });
+    voice.mic.port.onmessage = (e) => {
       if (!voice.muted && voice.ws && voice.ws.readyState === WebSocket.OPEN) voice.ws.send(e.data);
     };
     const silent = voice.ctx.createGain();
     silent.gain.value = 0;
-    const source = voice.ctx.createMediaStreamSource(voice.stream);
-    source.connect(mic).connect(silent).connect(voice.ctx.destination);
+    voice.mic.connect(silent).connect(voice.ctx.destination);
     voice.inLevel = voice.ctx.createAnalyser();
     voice.inLevel.fftSize = 1024;
-    source.connect(voice.inLevel);
+    await openMic();
     connectVoice();
   } catch (err) {
     voice.wanted = false;
@@ -353,6 +351,60 @@ async function startVoice() {
     $("voice-label").textContent = "Click to enable voice";
   }
 }
+
+// --- which microphone ----------------------------------------------------------------------
+const MIC_KEY = "jarvis_hub_mic";
+
+async function openMic() {
+  // The chosen mic (kept on this device), or Windows' default if none was chosen or it's gone.
+  const wanted = localStorage.getItem(MIC_KEY);
+  const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 };
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: wanted ? { ...audio, deviceId: { exact: wanted } } : audio });
+  } catch (err) {
+    if (!wanted) throw err;
+    localStorage.removeItem(MIC_KEY); // unplugged: fall back to the default
+    stream = await navigator.mediaDevices.getUserMedia({ audio });
+  }
+  if (voice.source) voice.source.disconnect();
+  if (voice.stream) voice.stream.getTracks().forEach((t) => t.stop());
+  voice.stream = stream;
+  voice.source = voice.ctx.createMediaStreamSource(stream);
+  voice.source.connect(voice.mic);
+  voice.source.connect(voice.inLevel);
+  await listMics();
+}
+
+async function listMics() {
+  const select = $("mic-select");
+  const mics = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "audioinput");
+  const current = voice.stream && voice.stream.getAudioTracks()[0].getSettings().deviceId;
+  select.replaceChildren(
+    ...mics
+      .filter((d) => d.deviceId !== "communications") // a duplicate of one of the others
+      .map((d) => {
+        const o = document.createElement("option");
+        o.value = d.deviceId;
+        o.textContent = (d.label || "Microphone").replace(/^(Default|Communications) - /, "");
+        if (d.deviceId === "default") o.textContent = `Windows default (${o.textContent})`;
+        o.selected = d.deviceId === (localStorage.getItem(MIC_KEY) || current);
+        return o;
+      }),
+  );
+  select.hidden = mics.length === 0;
+}
+
+$("mic-select").addEventListener("change", async (e) => {
+  localStorage.setItem(MIC_KEY, e.target.value);
+  try {
+    await openMic();
+    caption("assistant", `Listening through ${e.target.selectedOptions[0].textContent}, sir.`);
+  } catch {
+    caption("assistant", "I couldn't open that microphone, sir.");
+  }
+});
+navigator.mediaDevices?.addEventListener?.("devicechange", () => voice.stream && listMics());
 
 function connectVoice() {
   const url = state.voice.url.replace(/^http/, "ws") + "/ws";
@@ -374,6 +426,10 @@ function connectVoice() {
       addLine(msg.role, msg.text);
     } else if (msg.type === "interrupt") {
       stopPlayback();
+    } else if (msg.type === "mute") {
+      // "Mute" / "shut up": the mic stays off until sir turns it back on.
+      if (!voice.muted) toggleMute();
+      caption("assistant", "Muted. Click the microphone button, or the tray icon, to turn me back on.");
     }
     renderVoice();
   };

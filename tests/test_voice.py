@@ -7,7 +7,7 @@ import aiohttp.test_utils as atu
 import pytest
 from aiohttp import WSMsgType
 
-from jarvis.voice.server import UNAUTHORIZED, VoiceServer
+from jarvis.voice.server import UNAUTHORIZED, VoiceServer, is_mute_command
 from jarvis.voice.text import speakable, speech_chunks, split_sentences
 from jarvis.voice.vad import FRAME_BYTES, Endpointer, frame_db
 
@@ -317,3 +317,45 @@ async def test_say_speaks_a_greeting_and_engages() -> None:
         assert b"Good evening, sir." in got
     finally:
         await client.close()
+
+
+async def test_ambient_mute_command_mutes_without_answering() -> None:
+    heard: list[str] = []
+
+    async def respond(text: str) -> str:
+        heard.append(text)
+        return "Certainly, sir."
+
+    lines = ["shut up", "JARVIS, what time is it?", "Mute yourself."]
+    client, ws = await ambient_client(lines, respond)
+    try:
+        await utter(ws)  # "shut up" to someone else, JARVIS not in a conversation: ignored
+        with pytest.raises(TimeoutError):
+            await ws.receive(timeout=0.5)
+        await utter(ws)
+        await drain(ws, listening)
+        await utter(ws)  # mid-conversation, no name needed
+        got = await drain(ws, listening)
+        assert {"type": "mute"} in got and {"type": "engaged", "engaged": False} in got
+        assert not any(isinstance(m, bytes) for m in got)  # said nothing
+        assert heard == ["JARVIS, what time is it?"]
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    ("text", "mute"),
+    [
+        ("mute", True),
+        ("Mew.", True),
+        ("Hey, Jarvis, shut up.", True),
+        ("Jarvis, be quiet please", True),
+        ("stop talking", True),
+        ("How do I mute my mic in Discord?", False),
+        ("Jarvis, is it quiet in here?", False),
+        ("unmute them.", False),
+        ("Now mute yourself when I tell you to.", False),
+    ],
+)
+def test_is_mute_command(text: str, mute: bool) -> None:
+    assert is_mute_command(text) is mute

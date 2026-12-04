@@ -11,6 +11,9 @@ Protocol (one WebSocket per call):
                                                  "spoken_only"?: true}
                    text   {"type": "engaged", "engaged": bool}      ambient mode only
                    text   {"type": "interrupt"}                    stop playing now (barge-in)
+                   text   {"type": "mute"}                         sir said "mute" / "shut up":
+                                                                   stop sending the mic until
+                                                                   sir turns it back on
                    binary 24 kHz 16-bit mono PCM, streamed in chunks of ~0.7 s
 
 Modes: a phone call answers everything you say. "ambient" (the hub on the PC, listening all
@@ -52,6 +55,20 @@ DISMISS = re.compile(
     re.IGNORECASE,
 )
 ENGAGE_SECONDS = 60.0
+# "Mute", "JARVIS, shut up", "be quiet please": a short command on its own, so a sentence that
+# merely mentions muting ("how do I mute my mic in Discord?") is answered, not obeyed.
+# Whisper sometimes hears a lone "mute" as "mew".
+MUTE = re.compile(
+    r"\b(mute|mew|shut up|be quiet|quiet down|silence|hush|stop talking|go quiet|pipe down)\b",
+    re.IGNORECASE,
+)
+MUTE_MAX_WORDS = 4
+
+
+def is_mute_command(text: str) -> bool:
+    words = [w for w in re.findall(r"[a-z']+", text.lower()) if not WAKE_WORD.fullmatch(w)]
+    filler = {"hey", "ok", "okay", "please", "now", "just", "yourself", "up", "can", "you"}
+    return bool(MUTE.search(text)) and len([w for w in words if w not in filler]) <= MUTE_MAX_WORDS
 
 
 class SpeechToText(Protocol):
@@ -169,6 +186,10 @@ class VoiceSession:
                 if engaged:
                     await self._send({"type": "state", "state": "listening"})
                 return
+            speaking = prev is not None and not prev.done()
+            if is_mute_command(text) and (engaged or speaking or WAKE_WORD.search(text)):
+                await self._mute(text, prev)
+                return
             if not engaged and not WAKE_WORD.search(text):
                 log.debug("Not addressed: %s", text)
                 return
@@ -202,6 +223,16 @@ class VoiceSession:
         except Exception:
             log.exception("Voice turn failed")
             await self._send({"type": "state", "state": "listening"})
+
+    async def _mute(self, text: str, prev: "asyncio.Task[None] | None") -> None:
+        """Go quiet at once; the page stops sending the mic until sir turns it back on."""
+        log.info("Muted by voice: %s", text)
+        if prev and not prev.done():
+            prev.cancel()
+        await self._send({"type": "interrupt"})
+        await self._send({"type": "mute"})
+        await self._disengage()
+        await self._send({"type": "state", "state": "listening"})
 
     async def _say(self, text: str, prev: "asyncio.Task[None] | None") -> None:
         """Speak without being asked (a greeting), then listen for a reply without the name."""

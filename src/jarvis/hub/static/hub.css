@@ -44,6 +44,11 @@ header { display: flex; align-items: center; gap: 8px; padding: 10px 14px; z-ind
   border: 1px solid var(--line); border-radius: 9px; background: var(--glass); color: var(--muted);
   backdrop-filter: blur(8px);
 }
+#mic-select {
+  max-width: 190px; height: 32px; padding: 0 8px; border: 1px solid var(--line); border-radius: 9px;
+  background: var(--glass); color: var(--muted); font: inherit; font-size: 12px; text-overflow: ellipsis;
+}
+#mic-select option { background: #0b1722; color: var(--text); }
 .icon:hover, .pill:hover { color: var(--text); border-color: rgba(92, 200, 255, .35); }
 .icon[aria-pressed="true"] { color: var(--alert); border-color: #ff6b6b55; }
 
