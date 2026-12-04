@@ -8,7 +8,7 @@ import pytest
 from aiohttp import WSMsgType
 
 from jarvis.voice.server import UNAUTHORIZED, VoiceServer
-from jarvis.voice.text import speakable, split_sentences
+from jarvis.voice.text import speakable, speech_chunks, split_sentences
 from jarvis.voice.vad import FRAME_BYTES, Endpointer, frame_db
 
 # --- text ---
@@ -169,8 +169,7 @@ async def test_full_turn() -> None:
                 "role": "assistant",
                 "text": "It's **3 PM** right now. Anything else? 😀",
             },
-            b"It's 3 PM right now.",  # spoken one sentence at a time, without Markdown or emoji
-            b"Anything else?",
+            b"It's 3 PM right now. Anything else?",  # one TTS call, no Markdown or emoji
             {"type": "state", "state": "listening"},
         ]
     finally:
@@ -212,3 +211,13 @@ def test_settings_require_token_when_voice_enabled() -> None:
     with pytest.raises(ValidationError, match="VOICE_TOKEN"):
         make_settings(voice_enabled=True)
     assert make_settings(voice_enabled=True, voice_token="x").voice_enabled
+
+
+def test_speech_chunks_keep_a_reply_together() -> None:
+    assert speech_chunks("One thing. Another thing! A third?") == [
+        "One thing. Another thing! A third?"
+    ]
+    long = " ".join(f"Sentence number {i} is here." for i in range(40))
+    chunks = speech_chunks(long)
+    assert len(chunks) > 1 and all(len(c) <= 400 for c in chunks)
+    assert " ".join(chunks) == long

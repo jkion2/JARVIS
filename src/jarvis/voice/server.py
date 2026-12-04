@@ -26,7 +26,7 @@ from typing import Any, Protocol
 
 from aiohttp import WSMsgType, web
 
-from jarvis.voice.text import speakable, split_sentences
+from jarvis.voice.text import speakable, speech_chunks
 from jarvis.voice.vad import FRAME_BYTES, Endpointer
 
 log = logging.getLogger(__name__)
@@ -122,7 +122,7 @@ class VoiceSession:
             t_llm = time.perf_counter() - t0 - t_stt
             await self._send({"type": "transcript", "role": "assistant", "text": reply})
             first = True
-            for sentence in split_sentences(speakable(reply)):
+            for sentence in speech_chunks(speakable(reply)):
                 # aclosing: if the user interrupts, stop generating right away (frees the GPU).
                 async with aclosing(self.tts.stream(sentence)) as chunks:
                     async for audio_out in chunks:
