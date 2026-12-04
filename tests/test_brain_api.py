@@ -110,3 +110,29 @@ async def test_warmup_loads_the_llm() -> None:
         assert brain.llm.warmed == 1
     finally:
         await client.close()
+
+
+async def test_cancel_stops_the_request_in_progress() -> None:
+    import asyncio
+
+    brain = FakeBrain()
+    started = asyncio.Event()
+
+    async def slow(user_id: int, text: str, *, spoken: bool = False):
+        started.set()
+        await asyncio.sleep(30)
+        return "Playing it, sir.", None
+
+    brain.respond_with_action = slow  # type: ignore[method-assign]
+    client = await client_for(brain)
+    try:
+        pending = asyncio.ensure_future(
+            client.post("/respond", json={"text": "play it", "spoken": True}, headers=AUTH)
+        )
+        await asyncio.wait_for(started.wait(), 5)
+        assert (await client.post("/cancel")).status == 401
+        resp = await client.post("/cancel", headers=AUTH)
+        assert await resp.json() == {"cancelled": 1}
+        assert await (await pending).json() == {"reply": "", "action": "cancelled"}
+    finally:
+        await client.close()

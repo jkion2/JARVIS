@@ -7,7 +7,7 @@ import aiohttp.test_utils as atu
 import pytest
 from aiohttp import WSMsgType
 
-from jarvis.voice.server import UNAUTHORIZED, Reply, VoiceServer, is_noise
+from jarvis.voice.server import UNAUTHORIZED, Reply, VoiceServer, is_cancel, is_noise
 from jarvis.voice.text import speakable, speech_chunks, split_sentences
 from jarvis.voice.vad import FRAME_BYTES, Endpointer, frame_db
 
@@ -176,7 +176,7 @@ async def test_full_turn() -> None:
         await client.close()
 
 
-async def test_barge_in_stops_speech_but_reply_is_kept() -> None:
+async def test_talking_while_it_thinks_is_ignored() -> None:
     release = asyncio.Event()
     finished: list[str] = []
 
@@ -193,12 +193,18 @@ async def test_barge_in_stops_speech_but_reply_is_kept() -> None:
         await ws.send_bytes(QUIET * 50 + LOUD * 25 + QUIET * 40)
         while (await ws.receive_json(timeout=5)).get("role") != "user":
             pass
-        await ws.send_bytes(LOUD * 25)  # user talks again while JARVIS is thinking
-        kinds = {(await ws.receive_json(timeout=5))["type"] for _ in range(2)}
-        assert kinds == {"interrupt", "state"}
+        await ws.send_bytes(LOUD * 25 + QUIET * 40)  # sir talks again while JARVIS thinks
+        await asyncio.sleep(0.3)
         release.set()
-        await asyncio.sleep(0.1)
-        assert finished == ["what time is it"]  # the first reply still completed (and saved)
+        got = []
+        while (msg := await ws.receive(timeout=5)).type != WSMsgType.TEXT or msg.json() != {
+            "type": "state",
+            "state": "listening",
+        }:
+            got.append(msg.json() if msg.type == WSMsgType.TEXT else msg.data)
+        assert {"type": "interrupt"} not in got  # not cut off
+        assert any(isinstance(m, dict) and m.get("text") == "A long answer." for m in got)
+        assert finished == ["what time is it"]  # only the first request was sent
     finally:
         await client.close()
 
@@ -441,5 +447,57 @@ async def test_ambient_ignores_noise_and_long_tv_stretches() -> None:
         await utter(ws)
         await drain(ws, listening)
         assert heard == ["what's next on my calendar"]
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    ("text", "cancel"),
+    [
+        ("Stop.", True), ("Cancel that.", True), ("Never mind, JARVIS.", True),
+        ("Jarvis, stop", True), ("No, forget it.", True), ("Wait, hold on", True),
+        ("Hold on a sec", True), ("Actually, never mind", True), ("Don't do that", True),
+        ("Play my liked songs", False), ("What's the weather", False),
+        ("Stop telling me about the weather and play music right now please", False),
+    ],
+)  # fmt: skip
+def test_is_cancel(text: str, cancel: bool) -> None:
+    assert is_cancel(text) is cancel
+
+
+async def test_while_busy_only_a_cancel_counts() -> None:
+    started = asyncio.Event()
+    cancelled: list[bool] = []
+    heard: list[str] = []
+
+    async def slow(text: str) -> str:
+        heard.append(text)
+        started.set()
+        await asyncio.sleep(30)
+        return "Playing it, sir."
+
+    async def on_cancel() -> None:
+        cancelled.append(True)
+
+    server = VoiceServer(
+        ScriptedSTT(["JARVIS, play Ol' reliable", "what's that noise", "never mind"]),
+        FakeTTS(), slow, token="s3cret", on_cancel=on_cancel,
+    )  # fmt: skip
+    client = atu.TestClient(atu.TestServer(server.app()))
+    await client.start_server()
+    try:
+        ws = await client.ws_connect("/ws")
+        await ws.send_json({"type": "hello", "token": "s3cret", "mode": "ambient"})
+        await ws.receive_json(timeout=5)
+        await utter(ws)
+        await asyncio.wait_for(started.wait(), 5)
+        await utter(ws)  # ignored
+        await asyncio.sleep(0.3)
+        assert heard == ["JARVIS, play Ol' reliable"] and not cancelled
+        await utter(ws)  # "never mind": stops the request
+        got = await drain(ws, listening)
+        assert cancelled == [True]
+        assert {"type": "transcript", "role": "assistant", "text": "Cancelled, sir."} in got
+        assert heard == ["JARVIS, play Ol' reliable"]
     finally:
         await client.close()

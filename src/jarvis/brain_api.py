@@ -12,6 +12,8 @@ every request needs the shared access code.
                    (action: "mute" or "stand_by" when sir told JARVIS to go quiet)
                    503 if the LLM is unreachable, 401 without the right token
     POST /warmup   load the LLM into GPU memory now (a call just started)  ->  202
+    POST /cancel   stop the requests being worked on (sir said "stop")  ->  {"cancelled": n}
+                   (each answers {"reply": "", "action": "cancelled"})
 
 With a Hub, the hub app and its API are served here too (see jarvis/hub/web.py).
 """
@@ -50,6 +52,8 @@ class BrainAPI:
         self.port = port
         self._runner: web.AppRunner | None = None
         self._background: set[asyncio.Task[object]] = set()  # keep references until done
+        self._working: set[asyncio.Task[tuple[str, str | None]]] = set()  # /respond requests
+        self._called_off: set[asyncio.Task[tuple[str, str | None]]] = set()
         self.hub = hub
         self.hub_config = hub_config or HubWebConfig()
 
@@ -57,6 +61,7 @@ class BrainAPI:
         app = web.Application(client_max_size=64 * 1024)
         app.router.add_post("/respond", self._respond)
         app.router.add_post("/warmup", self._warmup)
+        app.router.add_post("/cancel", self._cancel)
         app.router.add_get("/lexicon", self._lexicon)
         if self.hub:
             HubWeb(
@@ -106,10 +111,30 @@ class BrainAPI:
             return web.json_response({"error": 'expected {"text": ...}'}, status=400)
         if not text:
             return web.json_response({"error": "empty text"}, status=400)
+        task = asyncio.ensure_future(
+            self.brain.respond_with_action(self.owner_id, text, spoken=bool(body.get("spoken")))
+        )
+        self._working.add(task)
         try:
-            reply, action = await self.brain.respond_with_action(
-                self.owner_id, text, spoken=bool(body.get("spoken"))
-            )
+            reply, action = await task
         except LLMUnavailableError:
             return web.json_response({"error": "llm unavailable"}, status=503)
+        except asyncio.CancelledError:
+            if task not in self._called_off:
+                raise
+            log.info("Request cancelled by sir: %s", text)
+            return web.json_response({"reply": "", "action": "cancelled"})
+        finally:
+            self._working.discard(task)
+            self._called_off.discard(task)
         return web.json_response({"reply": reply, "action": action})
+
+    async def _cancel(self, request: web.Request) -> web.Response:
+        """Stop whatever JARVIS is working on: a PC task halts before its next step."""
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        working = [t for t in self._working if not t.done()]
+        for task in working:
+            self._called_off.add(task)
+            task.cancel()
+        return web.json_response({"cancelled": len(working)})

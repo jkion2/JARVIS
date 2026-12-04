@@ -42,6 +42,20 @@ def remote_brain(http: httpx.AsyncClient, url: str, token: str):
     return respond
 
 
+def remote_cancel(http: httpx.AsyncClient, url: str, token: str):
+    """Tell the brain to stop the request it's working on (sir said "stop")."""
+
+    async def cancel() -> None:
+        try:
+            await http.post(
+                f"{url.rstrip('/')}/cancel", headers={"Authorization": f"Bearer {token}"}
+            )
+        except httpx.HTTPError as exc:
+            log.warning("Couldn't cancel on the brain: %s", exc)
+
+    return cancel
+
+
 HOTWORDS_MAX_CHARS = 400  # Whisper's prompt is short; the most recently seen names first
 LEXICON_REFRESH_SECONDS = 600
 
@@ -97,6 +111,7 @@ async def run(settings: Settings) -> None:
             stt, tts, remote_brain(http, settings.brain_url, brain_token),
             settings.voice_token.get_secret_value(), settings.voice_host, settings.voice_port,
             on_call_start=remote_warmup(http, settings.brain_url, brain_token),
+            on_cancel=remote_cancel(http, settings.brain_url, brain_token),
         )  # fmt: skip
         await server.start()
         names = asyncio.create_task(keep_names_fresh(stt, http, settings.brain_url, brain_token))

@@ -66,6 +66,22 @@ ENGAGE_SECONDS = 60.0
 # If the answer takes longer than this (it's doing something on the PC), say so first.
 HOLD_ON_SECONDS = 2.5
 HOLD_ON = "One moment, sir."
+CANCELLED = "Cancelled, sir."
+
+# While JARVIS is busy with a request, only these get through: anything else sir says is
+# ignored until the answer comes. Checked in code because it must work instantly, while the
+# model is busy with the request itself.
+CANCEL = re.compile(
+    r"(?:(?:no|nah|ok|okay|hey|actually|oh|wait|jarvis)\s+)*"
+    r"(?:(?:stop|cancel|abort|never\s?mind|forget\s+(?:it|that|about\s+it)|scratch\s+that"
+    r"|don'?t\s+(?:do\s+(?:it|that)|bother))(?:\s+[\w']+){0,3}"
+    r"|(?:wait|hold\s+on|hang\s+on)(?:\s+(?:jarvis|please|a\s+(?:sec|second|minute)))*)"
+)
+
+
+def is_cancel(text: str) -> bool:
+    words = " ".join(re.findall(r"[a-z']+", text.lower()))
+    return len(words.split()) <= 7 and bool(CANCEL.fullmatch(words))
 
 
 # Whisper hears a throat-clear or "hmm" as these; on their own they're not speech.
@@ -109,8 +125,12 @@ class VoiceSession:
         *,
         ambient: bool = False,
         engage_seconds: float = ENGAGE_SECONDS,
+        on_cancel: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.ws = ws
+        self.on_cancel = on_cancel  # stops the work on the brain's side (remote brain)
+        self._busy: asyncio.Future[str | Reply] | None = None  # the request being worked on
+        self._cancelled = False
         self.stt = stt
         self.tts = tts
         self.respond = respond
@@ -200,15 +220,44 @@ class VoiceSession:
             if event is None:
                 continue
             if event.kind == "start":
+                if self.busy:
+                    continue  # working on a request: only a cancel counts (checked below)
                 # Don't stop talking yet: it may be a cough or a "hmm". JARVIS stops once the
                 # sound turns out to be words meant for it (in _take_turn).
                 if self.engaged and not self.ambient:
                     await self._interrupt()
                 if self.engaged:
                     await self._send({"type": "state", "state": "hearing"})
+            elif self.busy:
+                # Kept apart from the turn in progress, so it isn't interrupted.
+                asyncio.create_task(self._while_busy(event.audio))
             else:
                 prev = self._turn
                 self._turn = asyncio.create_task(self._take_turn(event.audio, prev))
+
+    @property
+    def busy(self) -> bool:
+        """Thinking or acting on a request (not yet speaking the answer)."""
+        return self._busy is not None and not self._busy.done()
+
+    async def _while_busy(self, audio: bytes) -> None:
+        """Sir spoke while JARVIS was working: ignored, unless he's calling it off."""
+        try:
+            text = await self.stt.transcribe(audio)
+            if not text or not self.busy:
+                return
+            if not is_cancel(text):
+                log.info("Ignored while busy: %s", text)
+                return
+            log.info("Cancelled by voice: %s", text)
+            await self._send({"type": "transcript", "role": "user", "text": text})
+            self._cancelled = True
+            if self._busy:
+                self._busy.cancel()
+            if self.on_cancel:
+                await self.on_cancel()
+        except Exception:
+            log.exception("Handling speech while busy failed")
 
     async def _interrupt(self) -> None:
         """The user started talking: stop whatever JARVIS was saying."""
@@ -251,11 +300,23 @@ class VoiceSession:
             # finished and saved to history (it may have set a reminder); only speech stops.
             reply_task = asyncio.ensure_future(self.respond(text))
             reply_task.add_done_callback(_log_failure)
+            self._busy, self._cancelled = reply_task, False
             try:
-                answer = await asyncio.wait_for(asyncio.shield(reply_task), HOLD_ON_SECONDS)
-            except TimeoutError:
-                await self._speak(HOLD_ON)
-                answer = await asyncio.shield(reply_task)
+                try:
+                    answer = await asyncio.wait_for(asyncio.shield(reply_task), HOLD_ON_SECONDS)
+                except TimeoutError:
+                    await self._speak(HOLD_ON)
+                    answer = await asyncio.shield(reply_task)
+            except asyncio.CancelledError:
+                if not (self._cancelled and reply_task.cancelled()):
+                    raise
+                await self._send({"type": "interrupt"})  # cut "One moment" short
+                await self._send({"type": "transcript", "role": "assistant", "text": CANCELLED})
+                await self._speak(CANCELLED)
+                await self._send({"type": "state", "state": "listening"})
+                return
+            finally:
+                self._busy = None
             reply = answer if isinstance(answer, Reply) else Reply(answer)
             t_llm = time.perf_counter() - t0 - t_stt
             if reply.action == "mute":
@@ -344,9 +405,11 @@ class VoiceServer:
         port: int = 8765,
         on_call_start: Callable[[], Awaitable[None]] | None = None,
         engage_seconds: float = ENGAGE_SECONDS,
+        on_cancel: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         if not token:
             raise ValueError("An access token is required")
+        self.on_cancel = on_cancel
         self.stt = stt
         self.tts = tts
         self.respond = respond
@@ -403,7 +466,7 @@ class VoiceServer:
         await ws.send_json({"type": "ready", "sample_rate": self.tts.sample_rate})
         await VoiceSession(
             ws, self.stt, self.tts, self.respond,
-            ambient=ambient, engage_seconds=self.engage_seconds,
+            ambient=ambient, engage_seconds=self.engage_seconds, on_cancel=self.on_cancel,
         ).run()  # fmt: skip
         log.info("Voice call ended")
         return ws
