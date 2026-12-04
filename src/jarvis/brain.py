@@ -18,6 +18,7 @@ import time
 from collections.abc import Awaitable, Callable
 
 from jarvis.clock import Clock
+from jarvis.habits import Habits
 from jarvis.lexicon import Lexicon
 from jarvis.llm import ChatMessage, LLMProvider, ToolCall
 from jarvis.memory import Database
@@ -90,8 +91,15 @@ code projects, remembering things, telling you a name was misheard without a new
 task: for "pc" only: the complete task in plain words, with the exact names. If he refers \
 back ("try again", "you didn't play it", "no, Ol' reliable"), rebuild the task from the \
 conversation with any correction applied. Use the name hints: they say what misheard \
-words really are. Empty for other intents.
+words really are. If the request is vague ("play some music", "put something on") and his \
+habits show what he usually means, fill that in. Empty for other intents.
 """
+# Requests where misheard names get fixed: only things named inside Spotify, Discord and
+# the like. Elsewhere ("does not work") a "close" name is a false match ("Network").
+NAMED_THINGS = re.compile(
+    r"\b(spotify|discord|slack|teams|play|playlist|album|song|server|channel|dms?)\b",
+    re.IGNORECASE,
+)
 ROUTER_SCHEMA = {
     "type": "object",
     "properties": {
@@ -138,7 +146,9 @@ class Brain:
         max_tool_rounds: int,
         context: Callable[[], Awaitable[str | None]] | None = None,
         lexicon: Lexicon | None = None,
+        habits: Habits | None = None,
     ) -> None:
+        self.habits = habits  # what JARVIS has learned about how sir uses it
         self.context = context  # extra per-turn context, e.g. sir's window
         self.lexicon = lexicon  # sir's names, to fix misheard ones
         self.llm = llm
@@ -156,6 +166,9 @@ class Brain:
         content = self.system_prompt
         if notes:
             content += NOTES_HEADER + "\n".join(f"#{n.id}: {n.text}" for n in notes)
+        learned = await self.habits.summary() if self.habits else ""
+        if learned:
+            content += f"\n{learned}\n"
         return ChatMessage(role="system", content=content)
 
     async def respond(self, user_id: int, text: str, *, spoken: bool = False) -> str:
@@ -176,22 +189,42 @@ class Brain:
             intent, task = await self._route(user_id, text)
             if spoken and intent == "quiet":
                 log.info("Going quiet: %s", text)
+                await self._observe("quiet", text)
                 return "", "mute"
             if spoken and intent == "done":
                 log.info("Standing by: %s", text)
+                await self._observe("done", text)
                 return "Very good, sir.", "stand_by"
             if intent == "pc" and task and self.skills.get("operate_pc"):
-                return await self._do_on_pc(user_id, text, task), None
-            return await self._respond(user_id, text, spoken), None
+                reply, task, ok = await self._do_on_pc(user_id, text, task)
+                await self._observe("pc", text, task, ok)
+                return reply, None
+            reply = await self._respond(user_id, text, spoken)
+            await self._observe("answer", text)
+            return reply, None
+
+    async def _observe(self, kind: str, text: str, task: str = "", ok: bool | None = None):
+        if self.habits:
+            try:
+                await self.habits.observe(kind, text, task, ok)
+            except Exception:
+                log.exception("Couldn't log the request for habits")
+
+    async def reflect_if_due(self) -> None:
+        """Update what JARVIS has learned about sir, when enough is new and it's idle."""
+        if self.habits and self.habits.due and not self._lock.locked():
+            await self.habits.reflect()
 
     async def _route(self, user_id: int, text: str) -> tuple[str, str]:
         """("quiet" | "done" | "pc" | "answer", the task for "pc")."""
         history = await self.db.recent_messages(user_id, ROUTER_HISTORY)
         earlier = "\n".join(f"{m.role}: {m.content[:200]}" for m in history) or "(none)"
-        hints = await self.lexicon.hint(text) if self.lexicon else ""
+        hints = await self.lexicon.hint(text) if self.lexicon and NAMED_THINGS.search(text) else ""
+        usual = await self.habits.usual_tasks() if self.habits else []
         prompt = (
             f"Earlier messages:\n{earlier}\n\n"
             f"Name hints: {hints or 'none'}\n\n"
+            f"Sir's habits (his usual PC requests): {'; '.join(usual) or 'none yet'}\n\n"
             f"Sir's latest message: {text}"
         )
         response = await self.llm.chat(
@@ -213,12 +246,14 @@ class Brain:
         log.info("Route: %s %s", intent, f"({task})" if task else "")
         return intent, task.strip()
 
-    async def _do_on_pc(self, user_id: int, text: str, task: str) -> str:
-        """Run the task on the PC, then answer from what actually happened."""
+    async def _do_on_pc(self, user_id: int, text: str, task: str) -> tuple[str, str, bool]:
+        """Run the task on the PC, then answer from what actually happened.
+        Returns (reply, the task as run, whether it worked)."""
         operate = self.skills.get("operate_pc")
-        if self.lexicon and operate is not None:  # read the app's lists first, then fix names
+        named = bool(NAMED_THINGS.search(task))
+        if self.lexicon and operate is not None and named:  # read the app's lists, fix names
             await operate._learn_app_names(task)  # type: ignore[attr-defined]
-        if self.lexicon:
+        if self.lexicon and named:
             fixed = await self.lexicon.correct(task)
             if fixed != task:
                 log.info("Names fixed: %r -> %r", task, fixed)
@@ -236,7 +271,7 @@ class Brain:
             reply = first or "That didn't work, sir."
         await self.db.add_message(user_id, "user", text)
         await self.db.add_message(user_id, "assistant", reply)
-        return reply
+        return reply, task, first.startswith("Done:")
 
     async def _respond(self, user_id: int, text: str, spoken: bool) -> str:
         current_user_text.set(text)

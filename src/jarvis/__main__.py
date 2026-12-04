@@ -19,6 +19,7 @@ from jarvis.briefing import BriefingScheduler
 from jarvis.clock import Clock
 from jarvis.config import Settings
 from jarvis.google import GoogleAuth, GoogleClient
+from jarvis.habits import Habits
 from jarvis.hub import Hub
 from jarvis.hub.web import HubWebConfig
 from jarvis.lexicon import Lexicon, clean_names, names_from_elements
@@ -115,6 +116,7 @@ async def run(settings: Settings) -> None:
                 return (await llm.chat([msg], [])).message.content.strip()
 
             lexicon = Lexicon(db)
+            habits = Habits(db, clock, llm)
 
             names_learned_at = [0.0]
 
@@ -148,6 +150,7 @@ async def run(settings: Settings) -> None:
                 vision=vision,
                 llm=llm,
                 lexicon=lexicon,
+                habits=habits,
             )
             brain = Brain(
                 llm,
@@ -158,6 +161,7 @@ async def run(settings: Settings) -> None:
                 history_messages=settings.history_messages,
                 max_tool_rounds=settings.max_tool_rounds,
                 lexicon=lexicon,
+                habits=habits,
             )
             briefing = (
                 BriefingScheduler(
@@ -176,6 +180,7 @@ async def run(settings: Settings) -> None:
                 periodic(alerts.flush, 30, "alert flush"),
                 periodic(monitor.run_once, settings.monitor_interval_seconds, "monitor"),
                 periodic(learn_names_on_pc, 60, "learning names from the PC"),
+                periodic(brain.reflect_if_due, 120, "learning sir's habits"),
             ]
             if briefing:
                 jobs.append(periodic(briefing.run_once, 30, "briefing"))

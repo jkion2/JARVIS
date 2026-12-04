@@ -11,6 +11,9 @@ from jarvis.llm.base import ChatMessage, LLMResponse, LLMUnavailableError, ToolC
 log = logging.getLogger(__name__)
 
 
+STRUCTURED_MAX_TOKENS = 1024
+
+
 class OllamaProvider:
     name = "ollama"
 
@@ -45,7 +48,10 @@ class OllamaProvider:
                 tools=[_to_ollama_tool(t) for t in tools] or None,
                 format=schema,
                 think=self._think,
-                options=self._options,
+                # A JSON answer is short; capped so a model that loops can't run for minutes.
+                options={**self._options, "num_predict": STRUCTURED_MAX_TOKENS}
+                if schema
+                else self._options,
                 keep_alive=self._keep_alive,
             )
         except (ConnectionError, httpx.HTTPError) as exc:
