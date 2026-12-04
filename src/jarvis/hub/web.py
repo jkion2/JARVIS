@@ -46,6 +46,13 @@ class HubWebConfig:
     pc_mac: str | None = None
 
 
+async def _revalidate_static(request: web.Request, response: web.StreamResponse) -> None:
+    """The page's scripts and styles: always check for a newer copy (a cheap 304 if unchanged).
+    Without this, the desktop app's web engine kept running an old hub.js after updates."""
+    if request.path.startswith(("/hub/static/", "/hub/voice/")):
+        response.headers["Cache-Control"] = "no-cache"
+
+
 class HubWeb:
     def __init__(
         self,
@@ -71,6 +78,7 @@ class HubWeb:
         r.add_get("/hub/sw.js", self._file("sw.js"))  # served here so its scope is /hub/
         r.add_get("/hub/manifest.webmanifest", self._file("manifest.webmanifest"))
         r.add_static("/hub/static", STATIC)
+        app.on_response_prepare.append(_revalidate_static)
         r.add_static("/hub/voice", VOICE_STATIC)
         r.add_get("/hub/api/state", self._guard(self._state))
         r.add_get("/hub/api/stream", self._guard(self._stream))

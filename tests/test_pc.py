@@ -13,12 +13,18 @@ from jarvis.skills import SkillContext
 from jarvis.skills.base import NoParams, current_user_text
 from jarvis.skills.builtin import pc as pc_skills
 from jarvis.skills.builtin.pc import (
-    ActionParams,
-    ConfirmPCAction,
+    ConfirmCommand,
     ListProjects,
     LookAtScreen,
     LookParams,
-    PCAction,
+    OpenLink,
+    OpenLinkParams,
+    OpenProject,
+    ProjectActionParams,
+    ProposeCommand,
+    RunParams,
+    SaveShortcut,
+    SaveShortcutParams,
     TrackParams,
     TrackProject,
 )
@@ -46,7 +52,7 @@ class FakePC:
                 "ok": True,
                 "result": {"top_cpu": [{"pid": 42, "name": "python.exe"}], "top_ram": []},
             }
-        if op in {"open_vscode", "stop", "run"}:
+        if op in {"open_vscode", "stop", "run", "open_url", "open_app", "media"}:
             return {"ok": True, "result": f"did {op}"}
         return {"ok": False, "error": "nope"}
 
@@ -114,40 +120,51 @@ async def test_look_at_screen_sends_the_screenshot_to_the_vision_model(pc_ctx) -
     assert "Code.exe - bot.py" in out and "saw b'hi'" in out
 
 
-async def test_actions_need_sirs_next_message_to_be_yes(
+async def test_running_a_command_needs_sirs_next_message_to_be_yes(
     pc_ctx: SkillContext, link: tuple[PCBridge, FakePC]
 ) -> None:
     _, fake = link
-    propose, confirm = PCAction(pc_ctx), ConfirmPCAction(pc_ctx)
+    propose, confirm = ProposeCommand(pc_ctx), ConfirmCommand(pc_ctx)
 
-    current_user_text.set("open kalshi-bot in vs code")
-    out = await propose.run(ActionParams(action="open_vscode", project="kalshi-bot"))
+    current_user_text.set("run the bot")
+    out = await propose.run(RunParams(project="kalshi-bot", command="python bot.py"))
     assert "Not done yet" in out
     # The model jumping ahead in the same turn: refused.
     assert "hasn't answered" in await confirm.run(NoParams())
-    assert not any(op == "open_vscode" for op, _ in fake.calls)
+    assert not any(op == "run" for op, _ in fake.calls)
 
     current_user_text.set("hmm, actually no")
     assert "didn't say yes" in await confirm.run(NoParams())
 
     current_user_text.set("yeah go ahead")
-    assert "did open_vscode" in await confirm.run(NoParams())
-    assert fake.calls[-1][0] == "open_vscode" and fake.calls[-1][1]["name"] == "kalshi-bot"
+    assert "did run" in await confirm.run(NoParams())
+    assert fake.calls[-1][0] == "run" and fake.calls[-1][1]["command"] == "python bot.py"
     # Used up: a second yes doesn't repeat it.
     assert "Nothing is waiting" in await confirm.run(NoParams())
 
 
-async def test_stop_names_the_process_when_asking(pc_ctx: SkillContext) -> None:
-    current_user_text.set("kill that python thing")
-    out = await PCAction(pc_ctx).run(ActionParams(action="stop", pid=42))
-    assert "stop python.exe (pid 42)" in out
+async def test_small_things_just_happen(
+    pc_ctx: SkillContext, link: tuple[PCBridge, FakePC]
+) -> None:
+    _, fake = link
+    current_user_text.set("open kalshi-bot in vs code")
+    params = ProjectActionParams(action="open_vscode", project="kalshi-bot")
+    assert await OpenProject(pc_ctx).run(params) == "did open_vscode"
+    await OpenLink(pc_ctx).run(OpenLinkParams(target="youtube.com"))
+    assert fake.calls[-1] == ("open_url", {"url": "https://youtube.com"})
 
 
-def test_action_params_need_their_details() -> None:
-    with pytest.raises(ValueError):
-        ActionParams(action="run", project="kalshi-bot")
-    with pytest.raises(ValueError):
-        ActionParams(action="stop")
+async def test_shortcuts_open_discord_in_the_app(
+    pc_ctx: SkillContext, link: tuple[PCBridge, FakePC]
+) -> None:
+    _, fake = link
+    copied = "https://discord.com/channels/111/222"
+    out = await SaveShortcut(pc_ctx).run(SaveShortcutParams(name="Squad chat", link=copied))
+    assert "discord://-/channels/111/222" in out
+    await OpenLink(pc_ctx).run(OpenLinkParams(target="squad chat"))
+    assert fake.calls[-1] == ("open_url", {"url": "discord://-/channels/111/222"})
+    out = await OpenLink(pc_ctx).run(OpenLinkParams(target="the group chat"))
+    assert "No shortcut called 'the group chat'" in out
 
 
 def test_projects_read_as_separate_plain_lines() -> None:

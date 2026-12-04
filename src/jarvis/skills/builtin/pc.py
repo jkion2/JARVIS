@@ -4,8 +4,10 @@ The work happens on the PC (jarvis.pc.agent, inside the JARVIS app), reached thr
 hub's PC link. Projects are the git repos in Documents, minus the ones sir excluded, plus
 any sir asked to track.
 
-Actions are two-step, enforced here and not left to the model: pc_action only proposes;
-confirm_pc_action runs it, and only if sir's *next* message is a plain yes.
+Small things (opening links, apps and projects, media keys, stopping a program) just happen.
+Running a command could change code or data, so it's two-step, enforced here and not left
+to the model: propose_command only proposes; confirm_command runs it, and only if sir's
+*next* message is a plain yes.
 """
 
 import base64
@@ -15,7 +17,7 @@ import time
 from collections import Counter
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from jarvis.pc import PCBridge, PCError, PCUnavailableError
 from jarvis.skills import NoParams, Skill, SkillContext
@@ -189,8 +191,9 @@ class LookAtScreen(PCSkill):
     name = "look_at_screen"
     description = (
         "Look at sir's whole screen, every monitor (a screenshot, read by the vision model, "
-        "then discarded). Use without asking whenever sir refers to 'this', 'here', 'my "
-        "screen', an error in front of them, or anything they're looking at."
+        "then discarded). Only when sir's latest message asks about their screen or "
+        "something in front of them ('look at this', 'what's this error', 'what's on my "
+        "screen'); never on your own."
     )
     Params = LookParams
 
@@ -262,82 +265,210 @@ class UntrackProject(PCSkill):
         return f"No longer tracking {name}."
 
 
-# --- actions: propose, then run only after sir's yes -----------------------------------------
+# --- doing things on the PC --------------------------------------------------------------------
+# Sir's rule: small things just happen; anything that could change code or sensitive data
+# (running a command) waits for a yes, checked here in code rather than left to the model.
 
-Action = Literal["open_vscode", "open_folder", "run", "stop"]
+SHORTCUTS_KEY = "pc_shortcuts"
 
 
-class ActionParams(BaseModel):
-    action: Action = Field(
-        description="open_vscode: open a project in VS Code. open_folder: open it in File "
-        "Explorer. run: run a command in the project folder (a new console window). "
-        "stop: stop a process by pid (get pids from list_projects or whats_running)."
+class ProjectActionParams(BaseModel):
+    action: Literal["open_vscode", "open_folder"] = Field(
+        description="open_vscode: open the project in VS Code. open_folder: in File Explorer."
     )
-    project: str | None = Field(None, description="Project name (not for stop).")
-    command: str | None = Field(None, description="For run: the command, e.g. 'python bot.py'.")
-    pid: int | None = Field(None, description="For stop: the process id.")
-
-    @model_validator(mode="after")
-    def _needs(self) -> "ActionParams":
-        if self.action == "stop" and self.pid is None:
-            raise ValueError("stop needs pid")
-        if self.action != "stop" and not self.project:
-            raise ValueError(f"{self.action} needs project")
-        if self.action == "run" and not (self.command or "").strip():
-            raise ValueError("run needs command")
-        return self
+    project: str = Field(min_length=1, description="Project name, e.g. 'kalshi-bot'.")
 
 
-class PCAction(PCSkill):
-    name = "pc_action"
+class OpenProject(PCSkill):
+    name = "open_project"
+    description = "Open one of sir's projects in VS Code or File Explorer, right away."
+    Params = ProjectActionParams
+
+    async def run(self, params: ProjectActionParams) -> str:
+        result, error = await self.ask(params.action, projects=True, name=params.project)
+        return error or result
+
+
+class StopParams(BaseModel):
+    pid: int = Field(description="Process id, from list_projects or whats_running.")
+
+
+class StopProcess(PCSkill):
+    name = "stop_process"
     description = (
-        "PROPOSE doing something on sir's PC: open a project in VS Code or Explorer, run a "
-        "command in a project, or stop a process. This does NOT do it: it returns what to "
-        "ask sir. Ask, and call confirm_pc_action only after sir says yes."
+        "Stop a program on sir's PC by its process id, right away. Windows itself and "
+        "JARVIS are protected. Get the pid from whats_running or list_projects first."
     )
-    Params = ActionParams
+    Params = StopParams
 
-    async def run(self, params: ActionParams) -> str:
-        if params.action == "stop":
-            running, error = await self.ask("running")
-            if error:
-                return error
-            procs = {p["pid"]: p for p in running["top_cpu"] + running["top_ram"]}
-            label = procs.get(params.pid, {}).get("name", "process")
-            what = f"stop {label} (pid {params.pid})"
-            op, args = "stop", {"pid": params.pid}
-        else:
-            op = params.action
-            args = {"name": params.project}
-            if op == "run":
-                args["command"] = params.command
-                what = f"run `{params.command}` in {params.project}, in a new console window"
-            elif op == "open_vscode":
-                what = f"open {params.project} in VS Code"
+    async def run(self, params: StopParams) -> str:
+        result, error = await self.ask("stop", pid=params.pid)
+        return error or result
+
+
+class OpenLinkParams(BaseModel):
+    target: str = Field(
+        min_length=1,
+        description="A web address (https://...), a discord:// or spotify: link, or the name "
+        "of a shortcut sir saved (e.g. 'squad chat').",
+    )
+
+
+class OpenLink(PCSkill):
+    name = "open_link"
+    description = (
+        "Open a web page, or a saved shortcut (a Discord channel or DM, a playlist, any link "
+        "sir saved), on sir's PC, right away. For 'open YouTube', 'bring up the squad chat'. "
+        "For a web search use https://www.google.com/search?q=..."
+    )
+    Params = OpenLinkParams
+
+    async def run(self, params: OpenLinkParams) -> str:
+        shortcuts = await load_shortcuts(self.ctx)
+        target = params.target.strip()
+        link = shortcuts.get(target.lower())
+        if link is None and "://" not in target and not target.startswith("spotify:"):
+            if "." in target and " " not in target:
+                link = f"https://{target}"  # "youtube.com"
             else:
-                what = f"open the {params.project} folder"
+                names = ", ".join(shortcuts) or "none saved yet"
+                return f"No shortcut called {target!r} (saved: {names}). Ask sir for the link."
+        result, error = await self.ask("open_url", url=link or target)
+        return error or result
+
+
+class OpenAppParams(BaseModel):
+    app: str = Field(min_length=1, description="The app's name, e.g. 'Discord', 'Steam'.")
+
+
+class OpenApp(PCSkill):
+    name = "open_app"
+    description = "Open an app on sir's PC by name (anything in the Start menu), right away."
+    Params = OpenAppParams
+
+    async def run(self, params: OpenAppParams) -> str:
+        result, error = await self.ask("open_app", name=params.app)
+        return error or result
+
+
+class MediaParams(BaseModel):
+    action: Literal["play_pause", "next", "previous", "mute", "volume_up", "volume_down"]
+    steps: int = Field(1, ge=1, le=25, description="For volume: how many notches (2% each).")
+
+
+class MediaKeys(PCSkill):
+    name = "media_keys"
+    description = (
+        "Press a media key on sir's PC: play/pause, next, previous, mute, volume up/down. "
+        "Works for whatever is playing (YouTube, a game, Spotify without its connection)."
+    )
+    Params = MediaParams
+
+    async def run(self, params: MediaParams) -> str:
+        result, error = await self.ask("media", action=params.action, steps=params.steps)
+        return error or result
+
+
+async def load_shortcuts(ctx: SkillContext) -> dict[str, str]:
+    raw = await ctx.db.kv_get(SHORTCUTS_KEY)
+    return json.loads(raw) if raw else {}
+
+
+class SaveShortcutParams(BaseModel):
+    name: str = Field(min_length=1, max_length=60, description="What sir calls it.")
+    link: str = Field(
+        min_length=1,
+        description="The link: https://..., a Discord link (https://discord.com/channels/...), "
+        "or a Spotify link.",
+    )
+
+
+class SaveShortcut(Skill):
+    name = "save_shortcut"
+    description = (
+        "Remember a link under a name so sir can say 'bring up <name>' later, e.g. a Discord "
+        "channel link copied with right-click > Copy Link."
+    )
+    Params = SaveShortcutParams
+
+    async def run(self, params: SaveShortcutParams) -> str:
+        link = params.link.strip()
+        # Discord's copied links open in the browser; discord:// opens the app itself.
+        link = re.sub(r"^https://(?:ptb\.|canary\.)?discord(?:app)?\.com/", "discord://-/", link)
+        if not link.lower().startswith(LINK_PREFIXES):
+            return "That isn't a link I can open (web, Discord or Spotify)."
+        shortcuts = await load_shortcuts(self.ctx)
+        shortcuts[params.name.strip().lower()] = link
+        await self.ctx.db.kv_set(SHORTCUTS_KEY, json.dumps(shortcuts))
+        return f"Saved: '{params.name}' opens {link}."
+
+
+class ListShortcuts(Skill):
+    name = "list_shortcuts"
+    description = "The links sir has saved as shortcuts."
+    Params = NoParams
+
+    async def run(self, params: NoParams) -> str:
+        shortcuts = await load_shortcuts(self.ctx)
+        return _compact(shortcuts) if shortcuts else "No shortcuts saved yet."
+
+
+class ForgetShortcutParams(BaseModel):
+    name: str = Field(min_length=1)
+
+
+class ForgetShortcut(Skill):
+    name = "forget_shortcut"
+    description = "Delete one of sir's saved shortcuts."
+    Params = ForgetShortcutParams
+
+    async def run(self, params: ForgetShortcutParams) -> str:
+        shortcuts = await load_shortcuts(self.ctx)
+        if shortcuts.pop(params.name.strip().lower(), None) is None:
+            return f"No shortcut called {params.name!r}."
+        await self.ctx.db.kv_set(SHORTCUTS_KEY, json.dumps(shortcuts))
+        return f"Forgot '{params.name}'."
+
+
+LINK_PREFIXES = ("http://", "https://", "discord://", "spotify:")
+
+
+class RunParams(BaseModel):
+    project: str = Field(min_length=1, description="Project to run it in.")
+    command: str = Field(min_length=1, description="The command, e.g. 'python bot.py'.")
+
+
+class ProposeCommand(PCSkill):
+    name = "propose_command"
+    description = (
+        "PROPOSE running a command in one of sir's projects (it could change code or data, "
+        "so it needs sir's yes). This does NOT run it: ask sir, and call confirm_command "
+        "only after they say yes."
+    )
+    Params = RunParams
+
+    async def run(self, params: RunParams) -> str:
+        what = f"run `{params.command}` in {params.project}, in a new console window"
         _pending.clear()
         _pending.update(
-            op=op, args=args, what=what, asked_in=current_user_text.get(), at=time.monotonic()
+            op="run",
+            args={"name": params.project, "command": params.command},
+            what=what,
+            asked_in=current_user_text.get(),
+            at=time.monotonic(),
         )
-        return (
-            f"Not done yet. Ask sir: shall I {what}? Wait for their answer; call "
-            "confirm_pc_action only if they say yes."
-        )
+        return f"Not done yet. Ask sir: shall I {what}? Call confirm_command only if they say yes."
 
 
-class ConfirmPCAction(PCSkill):
-    name = "confirm_pc_action"
-    description = (
-        "Carry out the PC action proposed by pc_action, after sir has said yes to it in "
-        "their latest message."
-    )
+class ConfirmCommand(PCSkill):
+    name = "confirm_command"
+    description = "Run the command proposed with propose_command, after sir has said yes."
     Params = NoParams
 
     async def run(self, params: NoParams) -> str:
         if not _pending or time.monotonic() - _pending["at"] > PROPOSAL_SECONDS:
             _pending.clear()
-            return "Nothing is waiting for a yes. Propose the action again with pc_action."
+            return "Nothing is waiting for a yes. Propose it again with propose_command."
         said = current_user_text.get()
         if said == _pending["asked_in"]:
             return f"Sir hasn't answered yet. Ask: shall I {_pending['what']}?"
@@ -345,5 +476,5 @@ class ConfirmPCAction(PCSkill):
             return f"Sir didn't say yes, so I haven't done it ({_pending['what']})."
         op, args, what = _pending["op"], dict(_pending["args"]), _pending["what"]
         _pending.clear()
-        result, error = await self.ask(op, projects=op != "stop", **args)
+        result, error = await self.ask(op, projects=True, **args)
         return error or f"Done ({what}): {result}"

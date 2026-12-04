@@ -448,6 +448,87 @@ def op_stop(pid: int) -> str:
     return f"Stopped {name} (pid {pid})."
 
 
+# --- small things: links, apps, media keys -----------------------------------------------------
+
+LINK_SCHEMES = ("http://", "https://", "discord://", "spotify:", "steam://", "mailto:")
+
+
+def op_open_url(url: str) -> str:
+    """A web page in the default browser, or a discord://, spotify: or steam:// link."""
+    url = url.strip()
+    if not url.lower().startswith(LINK_SCHEMES):
+        raise AgentError(f"I only open web, Discord, Spotify, Steam and mail links, not {url!r}.")
+    os.startfile(url)  # type: ignore[attr-defined]  # Windows
+    return f"Opened {url}"
+
+
+_apps: tuple[float, dict[str, str]] = (0.0, {})
+
+
+def _start_menu_apps() -> dict[str, str]:
+    """Start menu name -> AppID (cached for 10 minutes; listing takes about a second)."""
+    global _apps
+    if time.monotonic() - _apps[0] < 600 and _apps[1]:
+        return _apps[1]
+    out = subprocess.run(
+        ["powershell", "-NoProfile", "-Command",
+         "Get-StartApps | ForEach-Object { $_.Name + [char]9 + $_.AppID }"],
+        capture_output=True, text=True, timeout=20, creationflags=NO_WINDOW,
+    ).stdout  # fmt: skip
+    apps = dict(line.split("\t", 1) for line in out.splitlines() if "\t" in line)
+    _apps = (time.monotonic(), apps)
+    return apps
+
+
+APP_NICKNAMES = {
+    "vs code": "visual studio code", "vscode": "visual studio code", "code": "visual studio code",
+    "explorer": "file explorer", "edge": "microsoft edge", "settings": "settings",
+    "task manager": "task manager", "terminal": "terminal", "cmd": "command prompt",
+}  # fmt: skip
+
+
+def _best_app(name: str, apps: dict[str, str]) -> str | None:
+    wanted = name.lower().strip()
+    wanted = APP_NICKNAMES.get(wanted, wanted)
+    names = list(apps)
+    for test in (
+        lambda n: n.lower() == wanted,
+        lambda n: n.lower().startswith(wanted),
+        lambda n: wanted in n.lower(),
+        lambda n: all(word in n.lower() for word in wanted.split()),
+    ):
+        hits = sorted((n for n in names if test(n)), key=len)
+        if hits:
+            return hits[0]
+    return None
+
+
+def op_open_app(name: str) -> str:
+    apps = _start_menu_apps()
+    match = _best_app(name, apps)
+    if not match:
+        raise AgentError(f"No app called {name!r} in the Start menu.")
+    subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{apps[match]}"], creationflags=NO_WINDOW)
+    return f"Opened {match}."
+
+
+MEDIA_KEYS = {
+    "play_pause": 0xB3, "next": 0xB0, "previous": 0xB1,
+    "mute": 0xAD, "volume_down": 0xAE, "volume_up": 0xAF,
+}  # fmt: skip
+
+
+def op_media(action: str, steps: int = 1) -> str:
+    """Press a media key, as if on the keyboard: works with Spotify, YouTube, anything."""
+    key = MEDIA_KEYS.get(action)
+    if key is None:
+        raise AgentError(f"Unknown media action {action!r}.")
+    for _ in range(max(1, min(steps, 25)) if action.startswith("volume") else 1):
+        user32.keybd_event(key, 0, 0, 0)
+        user32.keybd_event(key, 0, 2, 0)  # key up
+    return f"Pressed {action.replace('_', ' ')}."
+
+
 OPS: dict[str, Callable[..., Any]] = {
     "projects": op_projects,
     "project": op_project,
@@ -460,6 +541,9 @@ OPS: dict[str, Callable[..., Any]] = {
     "open_folder": op_open_folder,
     "run": op_run,
     "stop": op_stop,
+    "open_url": op_open_url,
+    "open_app": op_open_app,
+    "media": op_media,
 }
 
 

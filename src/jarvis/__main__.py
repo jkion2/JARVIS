@@ -99,13 +99,6 @@ async def run(settings: Settings) -> None:
                 msg = ChatMessage(role="user", content=question, images=(image,))
                 return (await llm.chat([msg], [])).message.content.strip()
 
-            async def pc_context() -> str | None:
-                """Which window sir is in, for each turn (a line of text, no picture)."""
-                if not hub.pc.connected:
-                    return None
-                window = await hub.pc.call("context", wait=1)
-                return f"{window['app']}: {window['title']}"[:200]
-
             ctx = SkillContext(
                 owner_id=settings.allowed_user_id,
                 db=db,
@@ -126,7 +119,6 @@ async def run(settings: Settings) -> None:
                 home=settings.home_name,
                 history_messages=settings.history_messages,
                 max_tool_rounds=settings.max_tool_rounds,
-                context=pc_context,
             )
             briefing = (
                 BriefingScheduler(
