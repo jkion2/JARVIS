@@ -33,9 +33,8 @@ def to_pcm16(samples) -> bytes:  # numpy float array -> 16-bit little-endian PCM
 class QwenTTS:
     sample_rate = 24_000
 
-    def __init__(self, model: str, temperature: float = 0.7) -> None:
+    def __init__(self, model: str, temperature: float = 0.9) -> None:
         self.model_name = model
-        # Lower than the library default (0.9): steadier pitch from sentence to sentence.
         self.temperature = temperature
         self._model = None
         self._lock = asyncio.Lock()  # one utterance at a time on the GPU

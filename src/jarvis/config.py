@@ -96,8 +96,8 @@ class Settings(BaseSettings):
     # int8_float16 halves Whisper's GPU memory (~1.2 GB instead of 2.3) at near-equal accuracy.
     whisper_compute_type: str = "int8_float16"
     tts_model: str = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
-    # Sampling randomness: lower = steadier pitch and pacing between sentences.
-    tts_temperature: float = Field(default=0.7, gt=0.0, le=1.5)
+    # Sampling randomness (the library default). Lower measured no steadier, and changed the voice.
+    tts_temperature: float = Field(default=0.9, gt=0.0, le=1.5)
     models_dir: Path = Path("models")
 
     # --- Brain API (when the voice server runs on a different machine than the brain) ---

@@ -70,7 +70,9 @@ function playPcm(buffer) {
   const src = ctx.createBufferSource();
   src.buffer = audio;
   src.connect(ctx.destination);
-  const at = Math.max(ctx.currentTime + 0.03, playHead); // queue sentences back to back
+  // Queue chunks back to back. A reply's first chunk waits 0.25 s, so a late network packet
+  // doesn't leave a gap mid-word (gaps made the first reply sound choppy and unlike itself).
+  const at = playHead > ctx.currentTime ? playHead : ctx.currentTime + 0.25;
   src.start(at);
   playHead = at + audio.duration;
   sources.add(src);
