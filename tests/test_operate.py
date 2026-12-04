@@ -33,8 +33,8 @@ class ScriptedPC:
         return f"did {op}"
 
 
-def step(name: str, **args: Any) -> ChatMessage:
-    return ChatMessage(role="assistant", content="", tool_calls=[ToolCall(name, args)])
+def step(tool: str, /, **args: Any) -> ChatMessage:
+    return ChatMessage(role="assistant", content="", tool_calls=[ToolCall(tool, args)])
 
 
 def operator(ctx: SkillContext, pc: ScriptedPC, script: list[ChatMessage]) -> OperatePC:
@@ -62,8 +62,11 @@ async def test_searches_clicks_and_reports_done(ctx: SkillContext) -> None:
     assert out.startswith("Done: Playing Un Verano Sin Ti.")
     acts = [(op, p) for op, p in pc.calls if op != "ui_elements"]
     assert acts == [
-        ("ui_type", {"text": "Un Verano Sin Ti", "element_id": 2, "enter": True}),
-        ("ui_click", {"element_id": 1, "double": False, "right": False}),
+        (
+            "ui_type",
+            {"text": "Un Verano Sin Ti", "element_id": 2, "enter": True, "may_send": False},
+        ),
+        ("ui_click", {"element_id": 1, "double": False, "right": False, "may_send": False}),
     ]
 
 
@@ -74,7 +77,6 @@ async def test_failures_and_no_change_are_shown_to_the_model(ctx: SkillContext) 
     out = await skill.run(OperateParams(task="Open my Liked Songs"))
     assert out.startswith("Couldn't do it: not there")
     assert "failed: No element [99]" in out
-    assert "[nothing changed on screen]" in out
     last_prompt = skill.ctx.llm.calls[-1][0][-1].content  # type: ignore[union-attr]
     assert "Step 3 of" in last_prompt and "[nothing changed on screen]" in last_prompt
 
@@ -84,3 +86,34 @@ async def test_needs_the_pc(ctx: SkillContext) -> None:
     pc.connected = False
     out = await operator(ctx, pc, []).run(OperateParams(task="Open Discord"))
     assert "isn't connected" in out
+
+
+async def test_clicking_play_is_done_when_it_turns_to_pause(ctx: SkillContext) -> None:
+    pc = ScriptedPC(["[1] Button: Play Ol' reliable", "[7] Button: Pause Ol' reliable"])
+    skill = operator(ctx, pc, [step("click", n=1)])  # the model never says done itself
+    out = await skill.run(OperateParams(task="Play Ol' reliable"))
+    assert out.startswith("Done: playing Ol' reliable")
+    assert len([c for c in pc.calls if c[0] == "ui_click"]) == 1
+
+
+async def test_shows_what_changed_and_stops_repeating(ctx: SkillContext) -> None:
+    pc = ScriptedPC(["[1] Button: Home\n[2] Button: Search", "[1] Button: Home\n[3] Button: Back"])
+    skill = operator(ctx, pc, [step("click", n=2)] * 3)
+    out = await skill.run(OperateParams(task="Find something"))
+    assert out.startswith("Stopped: kept repeating")
+    prompt = skill.ctx.llm.calls[1][0][-1].content  # type: ignore[union-attr]
+    assert "+ Button: Back; - Button: Search" in prompt
+    assert len([c for c in pc.calls if c[0] == "ui_click"]) == 1  # the repeat is refused
+
+
+async def test_jump_to_uses_the_apps_switcher(ctx: SkillContext) -> None:
+    pc = ScriptedPC(["[1] Button: Inbox"])
+    skill = operator(ctx, pc, [step("jump_to", app="discord", name="valorshit"), step("done")])
+    await skill.run(OperateParams(task="Open the valorshit server in Discord"))
+    acts = [(op, p) for op, p in pc.calls if op != "ui_elements"]
+    assert acts == [
+        ("ui_focus", {"app": "discord"}),
+        ("ui_keys", {"keys": "ctrl+k"}),
+        ("ui_type", {"text": "valorshit"}),
+        ("ui_keys", {"keys": "enter"}),
+    ]

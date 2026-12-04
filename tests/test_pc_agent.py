@@ -70,3 +70,33 @@ def test_ui_refuses_terminals_and_editors(monkeypatch: pytest.MonkeyPatch) -> No
         ui._check_allowed(Win())
     assert {"code.exe", "windowsterminal.exe", "cmd.exe", "1password.exe"} <= ui.BLOCKED_APPS
     assert ui._escape("{x}") == "{{}x{}}"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows UI Automation")
+def test_ui_never_presses_consequential_buttons_unasked() -> None:
+    from jarvis.pc import ui
+
+    for name in ("Invite slimeedition", "Send", "Delete", "Join Voice", "Buy now", "Post"):
+        assert ui.SEND_CONTROL.search(name), name
+    for name in ("Play Ol' reliable", "Pause", "Search", "Next", "Sent slimeedition", "Home"):
+        assert not ui.SEND_CONTROL.search(name), name
+
+    class Focus:
+        def __init__(self, kind: str, name: str) -> None:
+            self.ControlTypeName, self.Name = kind, name
+
+    class Win:
+        ProcessId = 0
+
+    exe = {"exe": "discord.exe"}
+    original = ui._exe
+    ui._exe = lambda _w: exe["exe"]  # type: ignore[assignment]
+    try:
+        assert ui._enter_would_send(Win(), Focus("GroupControl", ""))  # the chat box
+        assert not ui._enter_would_send(Win(), Focus("ComboBoxControl", "Quick Switcher"))
+        assert not ui._enter_would_send(Win(), Focus("ListItemControl", "valorshit, Server"))
+        exe["exe"] = "steam.exe"
+        assert ui._enter_would_send(Win(), Focus("ButtonControl", "Purchase"))
+        assert not ui._enter_would_send(Win(), Focus("EditControl", "Search the store"))
+    finally:
+        ui._exe = original  # type: ignore[assignment]

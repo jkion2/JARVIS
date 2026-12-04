@@ -7,7 +7,7 @@ import aiohttp.test_utils as atu
 import pytest
 from aiohttp import WSMsgType
 
-from jarvis.voice.server import UNAUTHORIZED, VoiceServer, is_mute_command, is_noise
+from jarvis.voice.server import UNAUTHORIZED, Reply, VoiceServer, is_noise
 from jarvis.voice.text import speakable, speech_chunks, split_sentences
 from jarvis.voice.vad import FRAME_BYTES, Endpointer, frame_db
 
@@ -266,11 +266,16 @@ def listening(m: object) -> bool:
 async def test_ambient_answers_only_when_addressed_then_flows() -> None:
     heard: list[str] = []
 
-    async def respond(text: str) -> str:
+    async def respond(text: str) -> str | Reply:
         heard.append(text)
+        if text == "I'm all good for now":  # the brain called stand_by
+            return Reply("Very good, sir.", "stand_by")
         return "Certainly, sir."
 
-    lines = ["the tv is on", "JARVIS, what's on my desk list?", "and the weather?", "thanks jarvis"]
+    lines = [
+        "the tv is on", "JARVIS, what's on my desk list?", "and the weather?",
+        "I'm all good for now",
+    ]  # fmt: skip
     client, ws = await ambient_client(lines, respond)
     try:
         await utter(ws)  # not addressed: silently ignored
@@ -281,7 +286,7 @@ async def test_ambient_answers_only_when_addressed_then_flows() -> None:
         assert {"type": "engaged", "engaged": True} in got and b"Certainly, sir." in got
         await utter(ws)  # follow-up without the name: still engaged
         await drain(ws, listening)
-        await utter(ws)  # "thanks jarvis" ends the conversation
+        await utter(ws)  # sir is done: JARVIS stands by
         got = await drain(ws, listening)
         assert {"type": "engaged", "engaged": False} in got
         assert heard == lines[1:]
@@ -319,14 +324,16 @@ async def test_say_speaks_a_greeting_and_engages() -> None:
         await client.close()
 
 
-async def test_ambient_mute_command_mutes_without_answering() -> None:
+async def test_mute_when_the_brain_says_so() -> None:
     heard: list[str] = []
 
-    async def respond(text: str) -> str:
+    async def respond(text: str) -> str | Reply:
         heard.append(text)
+        if "shut" in text.lower():  # the brain understood "be quiet" and called go_quiet
+            return Reply("", "mute")
         return "Certainly, sir."
 
-    lines = ["shut up", "JARVIS, what time is it?", "Mute yourself."]
+    lines = ["shut up", "JARVIS, what time is it?", "Shut the fuck up."]
     client, ws = await ambient_client(lines, respond)
     try:
         await utter(ws)  # "shut up" to someone else, JARVIS not in a conversation: ignored
@@ -338,28 +345,40 @@ async def test_ambient_mute_command_mutes_without_answering() -> None:
         got = await drain(ws, listening)
         assert {"type": "mute"} in got and {"type": "engaged", "engaged": False} in got
         assert not any(isinstance(m, bytes) for m in got)  # said nothing
-        assert heard == ["JARVIS, what time is it?"]
+        assert heard == ["JARVIS, what time is it?", "Shut the fuck up."]
     finally:
         await client.close()
 
 
-@pytest.mark.parametrize(
-    ("text", "mute"),
-    [
-        ("mute", True),
-        ("Mew.", False),  # usually a throat-clear
-        ("Jarvis, mew.", True),
-        ("Hey, Jarvis, shut up.", True),
-        ("Jarvis, be quiet please", True),
-        ("stop talking", True),
-        ("How do I mute my mic in Discord?", False),
-        ("Jarvis, is it quiet in here?", False),
-        ("unmute them.", False),
-        ("Now mute yourself when I tell you to.", False),
-    ],
-)
-def test_is_mute_command(text: str, mute: bool) -> None:
-    assert is_mute_command(text) is mute
+async def test_stand_by_waits_for_the_name_even_with_the_window_in_front() -> None:
+    heard: list[str] = []
+
+    async def respond(text: str) -> str | Reply:
+        heard.append(text)
+        if text == "hang back":
+            return Reply("Very good, sir.", "stand_by")
+        return "Certainly, sir."
+
+    lines = ["what's my day like", "hang back", "and tomorrow?", "JARVIS, and tomorrow?", "ok"]
+    client, ws = await ambient_client(lines, respond)
+    try:
+        await ws.send_json({"type": "attention", "on": True})
+        await ws.receive_json(timeout=2)  # engaged
+        await utter(ws)
+        await drain(ws, listening)
+        await utter(ws)  # "hang back"
+        got = await drain(ws, listening)
+        assert b"Very good, sir." in got and {"type": "engaged", "engaged": False} in got
+        await utter(ws)  # window still in front, but standing by: ignored
+        with pytest.raises(TimeoutError):
+            await ws.receive(timeout=0.5)
+        await utter(ws)  # the name wakes it
+        await drain(ws, listening)
+        await utter(ws)  # and the conversation flows again without it
+        await drain(ws, listening)
+        assert heard == ["what's my day like", "hang back", "JARVIS, and tomorrow?", "ok"]
+    finally:
+        await client.close()
 
 
 async def test_ambient_no_wake_word_while_the_window_is_in_front() -> None:

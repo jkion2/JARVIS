@@ -102,3 +102,50 @@ async def test_offline_llm_raises_and_saves_nothing(db, ctx, clock) -> None:
     with pytest.raises(LLMUnavailableError):
         await make_brain(llm, db, ctx, clock).respond(OWNER, "hello?")
     assert await db.recent_messages(OWNER, 10) == []
+
+
+@pytest.mark.parametrize(
+    ("verdict", "expected"),
+    [("QUIET", ("", "mute")), ("DONE.", ("Very good, sir.", "stand_by"))],
+)
+async def test_spoken_quiet_and_done_skip_the_full_answer(db, ctx, clock, verdict, expected):
+    llm = FakeLLM([ChatMessage(role="assistant", content=verdict)])
+    brain = make_brain(llm, db, ctx, clock)
+    assert await brain.respond_with_action(OWNER, "shut the fuck up", spoken=True) == expected
+    assert len(llm.calls) == 1 and llm.calls[0][1] == []  # one quick check, no tools
+    assert await db.recent_messages(OWNER, 10) == []  # nothing to remember
+
+
+async def test_spoken_other_gets_a_normal_answer(db, ctx, clock) -> None:
+    llm = FakeLLM(
+        [
+            ChatMessage(role="assistant", content="OTHER"),
+            ChatMessage(role="assistant", content="Sunny, sir."),
+        ]
+    )
+    brain = make_brain(llm, db, ctx, clock)
+    assert await brain.respond_with_action(OWNER, "weather?", spoken=True) == ("Sunny, sir.", None)
+    typed = FakeLLM([ChatMessage(role="assistant", content="Hi.")])  # typed: no check
+    assert await make_brain(typed, db, ctx, clock).respond(OWNER, "shut up") == "Hi."
+
+
+async def test_claiming_done_without_a_tool_gets_one_nudge(db, ctx, clock) -> None:
+    llm = FakeLLM(
+        [
+            ChatMessage(role="assistant", content="Done, sir."),  # nothing actually ran
+            ChatMessage(role="assistant", tool_calls=(ToolCall("add", {"a": 1, "b": 1}),)),
+            ChatMessage(role="assistant", content="Done, sir."),
+        ]
+    )
+    assert await make_brain(llm, db, ctx, clock).respond(OWNER, "add one and one") == "Done, sir."
+    assert "didn't call any tool" in llm.calls[1][0][-1].content
+    assert len(llm.calls) == 3
+    stored = [m.content for m in await db.recent_messages(OWNER, 10)]
+    assert stored == ["add one and one", "Done, sir."]  # the nudge isn't kept
+
+
+async def test_plain_answers_are_not_nudged(db, ctx, clock) -> None:
+    llm = FakeLLM([ChatMessage(role="assistant", content="Paris, sir.")])
+    assert (
+        await make_brain(llm, db, ctx, clock).respond(OWNER, "capital of France?") == "Paris, sir."
+    )

@@ -13,20 +13,24 @@ Protocol (one WebSocket per call):
                                                  "spoken_only"?: true}
                    text   {"type": "engaged", "engaged": bool}      ambient mode only
                    text   {"type": "interrupt"}                    stop playing now (barge-in)
-                   text   {"type": "mute"}                         sir said "mute" / "shut up":
-                                                                   stop sending the mic until
-                                                                   sir turns it back on
+                   text   {"type": "mute"}                         sir told JARVIS to be quiet
+                                                                   (the brain decides): stop
+                                                                   sending the mic until sir
+                                                                   turns it back on
                    binary 24 kHz 16-bit mono PCM, streamed in chunks of ~0.7 s
 
 Modes: a phone call answers everything you say. "ambient" (the hub on the PC, listening all
 day) answers only when addressed by name ("JARVIS, ..."), then stays engaged for a minute so
-the conversation flows; "that's all" / "thanks, JARVIS" ends it early.
+the conversation flows. When sir says he's done ("hang back", "I'm all good for now"; the
+brain decides), JARVIS stands by: it answers nothing until it hears its name again, even
+with its window in front.
 
 Security: binds to localhost and is reached only through `tailscale serve` (HTTPS, your
 devices only), plus an access code checked in constant time.
 """
 
 import asyncio
+import dataclasses
 import hmac
 import json
 import logging
@@ -47,24 +51,18 @@ log = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
 UNAUTHORIZED = 4401  # WebSocket close code the page treats as "wrong access code"
 
-Respond = Callable[[str], Awaitable[str]]
+
+@dataclasses.dataclass(frozen=True)
+class Reply:
+    text: str
+    action: str | None = None  # "mute" or "stand_by": sir told JARVIS to go quiet
+
+
+Respond = Callable[[str], Awaitable["str | Reply"]]
 
 # Whisper spells the name a few ways; this also catches "Jervis" and "Jarvus".
 WAKE_WORD = re.compile(r"\bj[ae]rv[iu]s\b", re.IGNORECASE)
-DISMISS = re.compile(
-    r"\b(that'?s all|that will be all|that'?ll be all|thanks?,? jarvis|thank you,? jarvis|"
-    r"never ?mind|stop listening)\b",
-    re.IGNORECASE,
-)
 ENGAGE_SECONDS = 60.0
-# "Mute", "JARVIS, shut up", "be quiet please": a short command on its own, so a sentence that
-# merely mentions muting ("how do I mute my mic in Discord?") is answered, not obeyed.
-# Whisper sometimes hears a lone "mute" as "mew".
-MUTE = re.compile(
-    r"\b(mute|shut up|be quiet|quiet down|silence|hush|stop talking|go quiet|pipe down)\b",
-    re.IGNORECASE,
-)
-MUTE_MAX_WORDS = 4
 
 
 # Whisper hears a throat-clear or "hmm" as these; on their own they're not speech.
@@ -81,15 +79,6 @@ MAX_UNADDRESSED_WORDS = 40
 def is_noise(text: str) -> bool:
     words = re.findall(r"[a-z_']+", SOUND_TAG.sub(" ", text.lower()))
     return all(w in FILLERS for w in words)
-
-
-def is_mute_command(text: str) -> bool:
-    # A lone "mew" is usually a throat-clear; "JARVIS, mew" is sir saying "mute".
-    if WAKE_WORD.search(text) and re.search(r"\bmew\b", text, re.IGNORECASE):
-        return True
-    words = [w for w in re.findall(r"[a-z']+", text.lower()) if not WAKE_WORD.fullmatch(w)]
-    filler = {"hey", "ok", "okay", "please", "now", "just", "yourself", "up", "can", "you"}
-    return bool(MUTE.search(text)) and len([w for w in words if w not in filler]) <= MUTE_MAX_WORDS
 
 
 class SpeechToText(Protocol):
@@ -131,6 +120,7 @@ class VoiceSession:
         self._engaged_until = 0.0
         self._expiry: asyncio.Task[None] | None = None
         self._attention = False  # sir has the JARVIS window in front
+        self._standby = False  # sir said he's done: only "JARVIS" wakes it
 
     async def run(self) -> None:
         try:
@@ -157,17 +147,28 @@ class VoiceSession:
 
     @property
     def engaged(self) -> bool:
-        return not self.ambient or self._attention or time.monotonic() < self._engaged_until
+        if time.monotonic() < self._engaged_until:
+            return True
+        return not self._standby and (not self.ambient or self._attention)
 
     async def _set_attention(self, on: bool) -> None:
         if on == self._attention:
             return
         was = self.engaged
         self._attention = on
-        if on and not was:
+        now = self.engaged
+        if now and not was:
             await self._send({"type": "engaged", "engaged": True})
-        elif not on and was:
+        elif was and not now:
             await self._engage()  # switched away mid-conversation: the usual minute's grace
+
+    async def _stand_by(self) -> None:
+        """Sir is done for now: silent until he says "JARVIS", window in front or not."""
+        self._standby = True
+        self._engaged_until = 0.0
+        if self._expiry:
+            self._expiry.cancel()
+        await self._send({"type": "engaged", "engaged": False})
 
     async def _engage(self) -> None:
         was = self.engaged
@@ -232,13 +233,10 @@ class VoiceSession:
                 if engaged:
                     await self._send({"type": "state", "state": "listening"})
                 return
-            speaking = prev is not None and not prev.done()
-            if is_mute_command(text) and (engaged or speaking or WAKE_WORD.search(text)):
-                await self._mute(text, prev)
-                return
-            if not engaged and not WAKE_WORD.search(text):
+            if not engaged and not addressed:
                 log.debug("Not addressed: %s", text)
                 return
+            self._standby = False
             if prev and not prev.done():  # addressed while JARVIS was still talking
                 prev.cancel()
                 await self._send({"type": "interrupt"})
@@ -250,19 +248,24 @@ class VoiceSession:
             # finished and saved to history (it may have set a reminder); only speech stops.
             reply_task = asyncio.ensure_future(self.respond(text))
             reply_task.add_done_callback(_log_failure)
-            reply = await asyncio.shield(reply_task)
+            answer = await asyncio.shield(reply_task)
+            reply = answer if isinstance(answer, Reply) else Reply(answer)
             t_llm = time.perf_counter() - t0 - t_stt
-            await self._send({"type": "transcript", "role": "assistant", "text": reply})
-            t_first = await self._speak(reply)
-            log.info(
-                "Voice timing: STT %.2fs, brain %.2fs, first sound %.2fs",
-                t_stt, t_llm, t_first,
-            )  # fmt: skip
-            if self.ambient:
-                if DISMISS.search(text):
-                    await self._disengage()
-                else:
-                    await self._engage()
+            if reply.action == "mute":
+                await self._mute(text, None)
+                return
+            if reply.text:
+                await self._send({"type": "transcript", "role": "assistant", "text": reply.text})
+                t_first = await self._speak(reply.text)
+                log.info(
+                    "Voice timing: STT %.2fs, brain %.2fs, first sound %.2fs",
+                    t_stt, t_llm, t_first,
+                )  # fmt: skip
+            if reply.action == "stand_by":
+                log.info("Standing by: %s", text)
+                await self._stand_by()
+            elif self.ambient:
+                await self._engage()
             await self._send({"type": "state", "state": "listening"})
         except asyncio.CancelledError:
             raise

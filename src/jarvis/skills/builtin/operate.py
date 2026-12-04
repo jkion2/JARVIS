@@ -10,6 +10,7 @@ password managers or password fields.
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import Any
 
@@ -21,8 +22,10 @@ from jarvis.skills import Skill, SkillContext
 
 log = logging.getLogger(__name__)
 
-MAX_STEPS = 15
+MAX_STEPS = 10
 MAX_SECONDS = 150
+MAX_REPEATS = 2  # the same action twice in a row usually undoes it (Play, then Pause)
+NUMBER = re.compile(r"^\[\d+\] ")
 
 OPERATOR_PROMPT = """\
 You operate sir's Windows PC to complete one task, one action per step, like a careful \
@@ -34,13 +37,25 @@ How to work:
 - Use the numbered controls: click(n), or type(text, n, enter) into a search box or field.
 - Search boxes are the fastest way to find anything (songs, people, channels, settings).
 - After searching, click the result you want; for music, click its Play button.
-- Keyboard shortcuts are fine (e.g. ctrl+k in Discord jumps to a person or channel).
+- Discord, Slack or Teams: to open a DM, server or channel, use jump_to(app, name). \
+Their "Search" boxes only search messages: never use them to open things.
+- Keyboard shortcuts are fine.
+- Spotify: to play a playlist, album or song, find it (search, or Your Library) and click \
+its Play button (named like "Play <name>"); opening a page alone doesn't play it.
+- Names may be misheard by speech-to-text ("All Reliable" can mean "Ol' reliable"): pick \
+the closest match you can see.
 - If what you need isn't in the list, scroll, or call list_controls with a filter word.
 - Check the page headings and controls after each action: if they show the task is \
 done, call done right away with a short summary for sir. If it can't be done (not \
 found, not allowed), call give_up with the reason.
+- After each action you're told what changed on screen. A Play button turning into \
+Pause means it's playing; a window title now naming what the task asked for (e.g. \
+"@David - Discord" for David's DM) means it's open. Either way the task is done: call done. \
+Never click the same control again after it worked (clicking Play twice pauses it).
 - Never repeat an action that changed nothing; try something else or give up.
 - Do exactly the task, nothing more: if it says not to do something, don't.
+- Stay on the task's path: don't open menus, settings or dialogs it doesn't need. If you \
+can't find the thing within a few steps, give up and say what you saw.
 - Never touch code editors, terminals or password fields; never send messages or buy \
 anything unless the task explicitly says to.
 """
@@ -55,7 +70,16 @@ def _tool(tool_name: str, description: str, /, **props: Any) -> ToolSpec:
     )
 
 
+# Apps with a "jump to anything" switcher: the shortcut, then type a name, then Enter.
+JUMP_KEYS = {"discord": "ctrl+k", "slack": "ctrl+k", "teams": "ctrl+g"}
+
 TOOLS = [
+    _tool(
+        "jump_to",
+        "Discord/Slack/Teams: open a DM, server or channel by name (the fastest way).",
+        app={"type": "string", "enum": sorted(JUMP_KEYS)},
+        name={"type": "string"},
+    ),
     _tool("open_app", "Open an app by name (Start menu).", name={"type": "string"}),
     _tool("focus", "Bring an open app's window to the front.", app={"type": "string"}),
     _tool("open_link", "Open a web address or app link.", url={"type": "string"}),
@@ -100,8 +124,15 @@ TOOLS = [
 class OperateParams(BaseModel):
     task: str = Field(
         min_length=3,
-        description="What to do on the PC, in plain words with the details, e.g. 'Play Bad "
-        "Bunny's album Un Verano Sin Ti in Spotify' or 'Open my Discord DMs with David'.",
+        description="Sir's request as a task, with exactly the names he said (song, playlist, "
+        "person, page), in the form 'Play <what sir named> in Spotify' or 'Open my Discord "
+        "DM with <person sir named>'.",
+    )
+    may_send: bool = Field(
+        False,
+        description="True only if sir explicitly asked to send, post, invite, share, buy, "
+        "delete or join something. Otherwise those buttons (and Enter in chat boxes) are "
+        "refused.",
     )
 
 
@@ -126,13 +157,18 @@ class OperatePC(Skill):
         app = ""  # the window being worked in ("" = whatever is in front)
         steps: list[str] = []
         last_view = ""
+        last_actions: list[str] = []
+        clicked = ""  # the name of the control just clicked, e.g. "Play Ol' reliable"
         started = time.monotonic()
         for number in range(1, MAX_STEPS + 1):
             if time.monotonic() - started > MAX_SECONDS:
                 return _report("Ran out of time", steps)
             view = await self._view(app)
-            if steps and view == last_view:
-                steps[-1] += " [nothing changed on screen]"
+            if steps:
+                steps[-1] += f" [{_changes(last_view, view)}]"
+                started_playing = _now_playing(clicked, view)
+                if started_playing:  # a small model doesn't reliably notice it succeeded
+                    return _report(f"Done: playing {started_playing}", steps)
             last_view = view
             prompt = (
                 f"Task: {params.task}\n\nDone so far:\n"
@@ -159,7 +195,14 @@ class OperatePC(Skill):
                 return _report(f"Done: {args.get('summary', '')}", steps)
             if call.name == "give_up":
                 return _report(f"Couldn't do it: {args.get('reason', '')}", steps)
-            result, app = await self._act(call.name, args, app)
+            last_actions = [*last_actions, f"{call.name}{_short(args)}"][-MAX_REPEATS:]
+            if len(last_actions) == MAX_REPEATS and len(set(last_actions)) == 1:
+                window = next(
+                    (ln for ln in view.splitlines() if ln.startswith("Window in front:")), ""
+                )
+                return _report(f"Stopped: kept repeating the same action. {window}", steps)
+            clicked = _control_name(view, args.get("n")) if call.name == "click" else ""
+            result, app = await self._act(call.name, args, app, params.may_send)
             steps.append(f"{number}. {call.name}({_short(args)}) -> {result}")
         return _report("Stopped after the step limit", steps)
 
@@ -177,10 +220,25 @@ class OperatePC(Skill):
             f"Controls:\n{seen['elements']}"
         )
 
-    async def _act(self, name: str, args: dict[str, Any], app: str) -> tuple[str, str]:
+    async def _act(
+        self, name: str, args: dict[str, Any], app: str, may_send: bool = False
+    ) -> tuple[str, str]:
         pc = self.ctx.pc
         assert pc is not None
         try:
+            if name == "jump_to":
+                target = str(args.get("app", "")).lower()
+                if target not in JUMP_KEYS:
+                    return f"jump_to works in {', '.join(sorted(JUMP_KEYS))}.", app
+                await pc.call("ui_focus", app=target)
+                await pc.call("ui_keys", keys=JUMP_KEYS[target])
+                await asyncio.sleep(0.5)
+                await pc.call("ui_type", text=str(args.get("name", "")))
+                await asyncio.sleep(1.0)  # let the matches appear
+                # Enter opens the highlighted match; the agent refuses it if focus is a chat box.
+                await pc.call("ui_keys", keys="enter")
+                await asyncio.sleep(1.0)
+                return f"Jumped to {args.get('name')!r} in {target}.", target
             if name == "open_app":
                 result = await pc.call("open_app", name=str(args.get("name", "")))
                 await asyncio.sleep(3)  # let it start
@@ -197,6 +255,7 @@ class OperatePC(Skill):
                     element_id=int(args["n"]),
                     double=bool(args.get("double")),
                     right=bool(args.get("right")),
+                    may_send=may_send,
                 )
             elif name == "type":
                 n = args.get("n")
@@ -205,9 +264,10 @@ class OperatePC(Skill):
                     text=str(args.get("text", "")),
                     element_id=int(n) if n else None,
                     enter=bool(args.get("enter")),
+                    may_send=may_send,
                 )
             elif name == "keys":
-                result = await pc.call("ui_keys", keys=str(args.get("keys", "")))
+                result = await pc.call("ui_keys", keys=str(args.get("keys", "")), may_send=may_send)
             elif name == "scroll":
                 result = await pc.call("ui_scroll", direction=str(args.get("direction", "down")))
             elif name == "list_controls":
@@ -236,10 +296,52 @@ class OperatePC(Skill):
         return await self.ctx.vision(question, base64.b64decode(shot["jpeg_b64"]))
 
 
+def _control_name(view: str, n: Any) -> str:
+    match = re.search(rf"^\[{int(n)}\] \w+: (.+)$", view, re.M) if str(n).isdigit() else None
+    return match.group(1) if match else ""
+
+
+def _now_playing(clicked: str, view: str) -> str | None:
+    """It clicked "Play X" and now there's "Pause X": X is playing, the task is done."""
+    if not clicked.startswith("Play "):
+        return None
+    name = clicked.removeprefix("Play ")
+    return name if re.search(rf"^\[\d+\] \w+: Pause {re.escape(name)}$", view, re.M) else None
+
+
+def _changes(before: str, after: str) -> str:
+    """What an action changed, by control names (numbers shift as the list changes)."""
+    if before == after:
+        return "nothing changed on screen"
+
+    def window(view: str) -> str:
+        return next((ln for ln in view.splitlines() if ln.startswith("Window in front:")), "")
+
+    title = ""
+    if window(before) != window(after):
+        title = "window now: " + window(after).removeprefix("Window in front: ") + "; "
+
+    def names(view: str) -> list[str]:
+        return [NUMBER.sub("", line) for line in view.splitlines() if NUMBER.match(line)]
+
+    old, new = names(before), names(after)
+    added = [n for n in new if n not in set(old)][:5]
+    gone = [n for n in old if n not in set(new)][:5]
+    heading_line = next((ln for ln in after.splitlines() if ln.startswith("Page headings")), "")
+    parts = [f"+ {n}" for n in added] + [f"- {n}" for n in gone]
+    if not parts:
+        return "screen changed: " + title + (heading_line or "same controls")
+    return "screen changed: " + title + "; ".join(parts)
+
+
 def _short(args: dict[str, Any]) -> str:
     return json.dumps(args, ensure_ascii=False)[:120]
 
 
 def _report(outcome: str, steps: list[str]) -> str:
-    trail = "\n".join(steps[-8:]) or "(no steps)"
-    return f"{outcome}\nSteps taken:\n{trail}"
+    """Done: just the outcome (sir wants it done, not narrated). Otherwise the last steps,
+    so the brain can say briefly what went wrong."""
+    if outcome.startswith("Done"):
+        return f"{outcome} (Confirm to sir in a few words.)"
+    trail = "\n".join(steps[-6:]) or "(no steps)"
+    return f"{outcome}\nLast steps:\n{trail}"

@@ -12,6 +12,7 @@ working memory for one turn and would mostly waste context on later turns.
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable
 
@@ -30,6 +31,11 @@ phone. Their home is {home} (timezone {tz}). Your manner is calm, capable and li
 like a trusted butler: helpful, never gushing.
 
 - Be concise and direct; short answers read best. Use Markdown sparingly.
+- When sir gives a command, just do it and confirm in a few words ("Done, sir.", \
+"Playing Ol' Reliable."). Don't describe the steps, what you're about to do, or what \
+you saw along the way. Only explain if it failed.
+- Never say something is done unless a tool did it in this turn. If no tool can do it, \
+say so.
 - Things to do "at my desk" or "next time I'm on my PC" go on the desk list, not reminders.
 - When a tool can answer the question or perform the action, use it rather than guessing.
 - Never reply that you're checking or about to look something up: call the tool now, in \
@@ -43,7 +49,8 @@ again unless sir asks about it now.
 Google Tasks or the desk list, which are only for to-dos.
 - To do anything on the PC that no other tool does directly (play music in Spotify, \
 open a Discord chat, click things in an app or website), use operate_pc with the task \
-in plain words. Say it's done only when it reports done.
+in sir's own words (don't add details he didn't say, like an artist). Say it's done \
+only when it reports done.
 - On the PC, just do small things sir asks for (open a page, app, project or shortcut, \
 music, media keys, stop a program) and say it's done. Running a command needs sir's yes: \
 propose_command, ask, and call confirm_command only after they agree.
@@ -54,8 +61,43 @@ in [brackets]. Use that list to turn weekday names into dates; don't repeat it b
 """
 
 VOICE_HINT = (
-    "(Spoken aloud: use your tools as usual, then answer in one to three short sentences, "
-    "no Markdown, lists or emoji. Never mention this note.)"
+    "(Spoken aloud: use your tools as usual, then answer as briefly as you can, at most "
+    "three short sentences, no Markdown, lists or emoji. Speech-to-text may mishear names. "
+    "Never mention this note.)"
+)
+
+# Short spoken lines get this quick check first, so "shut the fuck up" or "hang back" works
+# however sir phrases it (a phrase list never keeps up), without the full prompt and tools.
+VOICE_INTENT_PROMPT = """\
+Classify what sir just said to his voice assistant JARVIS (speech-to-text; "mew" means \
+"mute"). Reply with one word.
+
+QUIET = he is telling JARVIS itself to stop talking or be silent. Any wording or tone \
+counts, even one word: "mute", "enough", "shush", "zip it", "shut up", "shut the fuck up", \
+"stop talking", "quiet".
+DONE = he is finished with JARVIS for now: "hang back", "I'm all good for now", "that's \
+all", "thanks Jarvis", "never mind", "go to sleep".
+OTHER = a question or request, including muting or stopping something else ("mute \
+Discord", "pause the music", "stop the song", "how do I mute my mic?"), thanks plus a new \
+request, or just "okay".
+"""
+INTENT_MAX_WORDS = 14
+INTENT_ACTIONS = {
+    "QUIET": ("", "mute"),
+    "MUTE": ("", "mute"),  # the model sometimes answers with the word itself
+    "DONE": ("Very good, sir.", "stand_by"),
+}
+
+# A reply that says it did something. If no tool ran this turn, the model is imitating
+# earlier "Done, sir." replies rather than acting: nudge it once to really do it.
+CLAIMS_ACTION = re.compile(
+    r"^\W*(done|opening|opened|playing|now playing|started|starting|launching|launched|"
+    r"paused|pausing|skipping|skipped|closing|closed|stopped|set|added|queued)\b",
+    re.IGNORECASE,
+)
+NOT_DONE_NUDGE = (
+    "(You didn't call any tool, so nothing has happened yet. Call the tool that does it "
+    "now, or tell sir you can't.)"
 )
 
 NOTES_HEADER = "\nThings the user asked you to remember (use them when relevant):\n"
@@ -93,13 +135,36 @@ class Brain:
         return ChatMessage(role="system", content=content)
 
     async def respond(self, user_id: int, text: str, *, spoken: bool = False) -> str:
+        return (await self.respond_with_action(user_id, text, spoken=spoken))[0]
+
+    async def respond_with_action(
+        self, user_id: int, text: str, *, spoken: bool = False
+    ) -> tuple[str, str | None]:
         """Generate a reply. Raises LLMUnavailableError if the model can't be reached.
 
         `spoken=True` marks a message from a live voice call, so the reply is short and
-        free of formatting that can't be read aloud.
+        free of formatting that can't be read aloud. For spoken lines, the action says when
+        sir told JARVIS to go quiet ("mute": until he turns the mic back on) or that he's
+        done for now ("stand_by": until he says "JARVIS"); the voice server acts on it.
         """
         async with self._lock:  # Discord and a voice call may both be talking to JARVIS
-            return await self._respond(user_id, text, spoken)
+            if spoken and len(text.split()) <= INTENT_MAX_WORDS:
+                intent = await self._voice_intent(text)
+                if intent:
+                    log.info("Voice intent %s: %s", intent[1], text)
+                    return intent
+            return await self._respond(user_id, text, spoken), None
+
+    async def _voice_intent(self, text: str) -> tuple[str, str] | None:
+        response = await self.llm.chat(
+            [
+                ChatMessage(role="system", content=VOICE_INTENT_PROMPT),
+                ChatMessage(role="user", content=text),
+            ],
+            [],
+        )
+        word = response.message.content.strip().upper().strip(".:*` ")
+        return INTENT_ACTIONS.get(word.split()[0] if word else "")
 
     async def _respond(self, user_id: int, text: str, spoken: bool) -> str:
         current_user_text.set(text)
@@ -130,6 +195,7 @@ class Brain:
         started = time.perf_counter()
         prompt_tokens = completion_tokens = 0
         reply: str | None = None
+        used_tools = nudged = False
 
         for _ in range(self.max_tool_rounds):
             response = await self.llm.chat(messages, tools)
@@ -139,7 +205,13 @@ class Brain:
 
             if not response.message.tool_calls:
                 reply = response.message.content.strip()
+                if not used_tools and not nudged and CLAIMS_ACTION.search(reply):
+                    log.info("Claimed without acting (%r); nudging", reply[:60])
+                    nudged = True
+                    messages.append(ChatMessage(role="user", content=NOT_DONE_NUDGE))
+                    continue
                 break
+            used_tools = True
 
             for call in response.message.tool_calls:
                 log.info("Tool call: %s(%s)", call.name, call.arguments)

@@ -14,6 +14,7 @@ All UI work runs on one dedicated thread (UI Automation is COM, which wants that
 import concurrent.futures
 import ctypes
 import logging
+import re
 import time
 from ctypes import wintypes
 from typing import Any
@@ -50,6 +51,27 @@ KEY_NAMES = {
     **{f"f{n}": f"F{n}" for n in range(1, 13)},
 }  # fmt: skip
 UIA_IS_PASSWORD = 30019
+# Where Enter or a Send button sends a message to someone. There, JARVIS presses Enter only in
+# a search / jump-to box, unless sir asked it to send something (may_send).
+CHAT_APPS = {
+    "discord.exe", "slack.exe", "ms-teams.exe", "teams.exe", "whatsapp.exe", "telegram.exe",
+    "signal.exe", "messenger.exe", "outlook.exe", "olk.exe", "thunderbird.exe",
+}  # fmt: skip
+SEARCH_FIELD = re.compile(r"search|find|where would you like to go|quick ?switch|jump", re.I)
+# Buttons with consequences for other people, money or data, in any app: JARVIS clicks
+# them only when sir asked for exactly that (may_send). "Invite <friend>" in Discord sends
+# them a DM, so it counts as sending.
+SEND_CONTROL = re.compile(
+    r"^\s*(send|post|reply|forward|invite|share|submit|publish|delete|remove|uninstall|"
+    r"buy|purchase|pay|checkout|check out|place order|order|subscribe|unsubscribe|"
+    r"accept|decline|confirm|join|call|start call|video call|leave|block|report|kick|ban|"
+    r"add friend|transfer|gift|sign out|log out|discard|reset|format)\b",
+    re.I,
+)
+NO_SEND = (
+    "That button would send, share, buy, delete or join something; I only press those when "
+    "you ask for exactly that."
+)
 UIA_HEADING_LEVEL = 30173  # 80050 = not a heading, 80051.. = heading levels 1..9
 
 
@@ -251,11 +273,15 @@ def op_ui_focus(app: str) -> str:
 
 
 @on_ui_thread
-def op_ui_click(element_id: int, double: bool = False, right: bool = False) -> str:
+def op_ui_click(
+    element_id: int, double: bool = False, right: bool = False, may_send: bool = False
+) -> str:
     ctrl = _element(element_id)
     win = _state["window"]
     _activate(win)
     name = (ctrl.Name or ctrl.ControlTypeName)[:60]
+    if not may_send and SEND_CONTROL.search(ctrl.Name or ""):
+        raise UIError(NO_SEND)
     if right:
         ctrl.RightClick(simulateMove=False, waitTime=0.3)
     elif double:
@@ -270,8 +296,33 @@ def _escape(text: str) -> str:
     return "".join("{{}" if ch == "{" else "{}}" if ch == "}" else ch for ch in text)
 
 
+def _enter_would_send(win: Any, focused: Any) -> bool:
+    """In a chat app, Enter in a text box (other than a search box) sends what's typed, and
+    Enter on a Send button sends. Enter on a list item, link or menu item just opens it
+    (e.g. the highlighted result in Discord's ctrl+k switcher)."""
+    name = (focused.Name or "") if focused is not None else ""
+    if focused is not None and focused.ControlTypeName == "ButtonControl":
+        return bool(SEND_CONTROL.search(name))  # in any app
+    if _exe(win) not in CHAT_APPS:
+        return False
+    if focused is None:
+        return True
+    if focused.ControlTypeName in SELECTS:
+        return False
+    return not SEARCH_FIELD.search(name)
+
+
+# Controls where Enter selects or opens rather than submitting typed text.
+SELECTS = {
+    "ListItemControl", "TreeItemControl", "MenuItemControl", "HyperlinkControl",
+    "TabItemControl", "DataItemControl",
+}  # fmt: skip
+
+
 @on_ui_thread
-def op_ui_type(text: str, element_id: int | None = None, enter: bool = False) -> str:
+def op_ui_type(
+    text: str, element_id: int | None = None, enter: bool = False, may_send: bool = False
+) -> str:
     import uiautomation as auto
 
     win = _state["window"] if element_id else _foreground()
@@ -284,12 +335,14 @@ def op_ui_type(text: str, element_id: int | None = None, enter: bool = False) ->
     focused = auto.GetFocusedControl()
     if focused is not None and focused.GetPropertyValue(UIA_IS_PASSWORD):
         raise UIError("That's a password field; I don't type passwords.")
+    if enter and not may_send and _enter_would_send(win, focused):
+        raise UIError(NO_SEND + " (Typed nothing; that field isn't a search box.)")
     auto.SendKeys(_escape(text) + ("{Enter}" if enter else ""), interval=0.01, waitTime=0.3)
     return f"Typed {text[:60]!r}" + (" and pressed Enter." if enter else ".")
 
 
 @on_ui_thread
-def op_ui_keys(keys: str) -> str:
+def op_ui_keys(keys: str, may_send: bool = False) -> str:
     """A shortcut like 'ctrl+k', 'alt+left', 'enter', 'esc'."""
     import uiautomation as auto
 
@@ -298,6 +351,9 @@ def op_ui_keys(keys: str) -> str:
     parts = [p.strip().lower() for p in keys.replace(" ", "").split("+") if p.strip()]
     if not parts:
         raise UIError("No keys given.")
+    sends = parts[-1] in ("enter", "return") and not may_send
+    if sends and _enter_would_send(win, auto.GetFocusedControl()):
+        raise UIError(NO_SEND)
     # uiautomation holds {Ctrl}/{Alt}/{Shift}/{Win} for the key after them: "{Ctrl}k" is Ctrl+K.
     sequence = ""
     for part in parts:

@@ -12,7 +12,7 @@ import httpx
 from pydantic import ValidationError
 
 from jarvis.config import Settings
-from jarvis.voice.server import VoiceServer
+from jarvis.voice.server import Reply, VoiceServer
 from jarvis.voice.stt import WhisperSTT
 from jarvis.voice.tts import QwenTTS
 
@@ -23,7 +23,7 @@ OFFLINE = "My brain is offline right now. The language model on your PC isn't re
 
 
 def remote_brain(http: httpx.AsyncClient, url: str, token: str):
-    async def respond(text: str) -> str:
+    async def respond(text: str) -> str | Reply:
         try:
             resp = await http.post(
                 f"{url.rstrip('/')}/respond",
@@ -36,7 +36,8 @@ def remote_brain(http: httpx.AsyncClient, url: str, token: str):
         if resp.status_code == 503:
             return OFFLINE
         resp.raise_for_status()
-        return str(resp.json()["reply"])
+        body = resp.json()
+        return Reply(str(body["reply"]), body.get("action"))
 
     return respond
 

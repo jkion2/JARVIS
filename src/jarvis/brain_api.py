@@ -7,7 +7,8 @@ Both machines share one conversation history this way.
 Binds to localhost; `tailscale serve` publishes it over HTTPS to my own devices only, and
 every request needs the shared access code.
 
-    POST /respond  {"text": "...", "spoken": true}  ->  {"reply": "..."}
+    POST /respond  {"text": "...", "spoken": true}  ->  {"reply": "...", "action": null}
+                   (action: "mute" or "stand_by" when sir told JARVIS to go quiet)
                    503 if the LLM is unreachable, 401 without the right token
     POST /warmup   load the LLM into GPU memory now (a call just started)  ->  202
 
@@ -97,7 +98,9 @@ class BrainAPI:
         if not text:
             return web.json_response({"error": "empty text"}, status=400)
         try:
-            reply = await self.brain.respond(self.owner_id, text, spoken=bool(body.get("spoken")))
+            reply, action = await self.brain.respond_with_action(
+                self.owner_id, text, spoken=bool(body.get("spoken"))
+            )
         except LLMUnavailableError:
             return web.json_response({"error": "llm unavailable"}, status=503)
-        return web.json_response({"reply": reply})
+        return web.json_response({"reply": reply, "action": action})
