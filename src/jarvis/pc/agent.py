@@ -295,13 +295,45 @@ def _is_jarvis_window(hwnd: int) -> bool:
 _tracker: ForegroundTracker | None = None
 
 
-def _current_window() -> int:
+def start_tracking() -> None:
     global _tracker
     if _tracker is None:
         _tracker = ForegroundTracker(_is_jarvis_window)
-        time.sleep(0.1)
-    hwnd = _tracker.hwnd or user32.GetForegroundWindow()
-    if not hwnd or not user32.IsWindow(hwnd):
+
+
+def _topmost_other_window() -> int:
+    """The highest window on screen that isn't JARVIS (EnumWindows goes top to bottom)."""
+    found: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def check(hwnd, _):
+        title = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, title, 256)
+        rect = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        if (
+            user32.IsWindowVisible(hwnd)
+            and not user32.IsIconic(hwnd)
+            and title.value
+            and title.value not in {"Program Manager", "Windows Input Experience"}
+            and rect.right - rect.left > 200
+            and rect.bottom - rect.top > 150
+            and not _is_jarvis_window(hwnd)
+        ):
+            found.append(hwnd)
+            return False
+        return True
+
+    user32.EnumWindows(check, 0)
+    return found[0] if found else 0
+
+
+def _current_window() -> int:
+    """The window sir was last using, other than JARVIS itself."""
+    start_tracking()
+    hwnd = _tracker.hwnd if _tracker and user32.IsWindow(_tracker.hwnd) else 0
+    hwnd = hwnd or _topmost_other_window()
+    if not hwnd:
         raise AgentError("I can't tell which window you're in.")
     return hwnd
 
@@ -479,6 +511,8 @@ async def _answer(ws, req: dict[str, Any]) -> None:
 
 
 def start_in_background(hub_url: str, token: str) -> threading.Thread:
+    if os.name == "nt":
+        start_tracking()  # from the start, so "this" means sir's window, not JARVIS
     thread = threading.Thread(
         target=lambda: asyncio.run(run(hub_url, token)), daemon=True, name="pc-agent"
     )
