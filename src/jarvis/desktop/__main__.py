@@ -35,23 +35,39 @@ def read_config() -> tuple[str, str]:
 
 
 def make_icon(size: int = 256):
-    """The JARVIS rings, drawn rather than shipped as a file."""
-    from PIL import Image, ImageDraw
+    """JARVIS's glowing blue circle on a transparent background, drawn rather than shipped."""
+    from PIL import Image, ImageDraw, ImageFilter
 
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    s = size / 512
-    d.rounded_rectangle((0, 0, size - 1, size - 1), radius=int(112 * s), fill=(11, 15, 20, 255))
-    c = size / 2
-    for r, w, alpha in ((150, 22, 230), (96, 10, 115)):
-        rr = r * s
-        d.ellipse(
-            (c - rr, c - rr, c + rr, c + rr),
-            outline=(92, 200, 255, alpha),
-            width=max(1, int(w * s)),
+    k = 4  # draw large, then shrink: smooth edges
+    big = size * k
+    c = big / 2
+    blue = (92, 200, 255)
+
+    def disc(r, fill=None, outline=None, width=0):
+        layer = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+        ImageDraw.Draw(layer).ellipse(
+            (c - r, c - r, c + r, c + r), fill=fill, outline=outline, width=width
         )
-    d.ellipse((c - 34 * s, c - 34 * s, c + 34 * s, c + 34 * s), fill=(92, 200, 255, 255))
-    return img
+        return layer
+
+    ring_r, ring_w = big * 0.40, max(k, int(big * 0.085))
+    img = disc(ring_r, outline=blue + (110,), width=ring_w).filter(
+        ImageFilter.GaussianBlur(big * 0.04)
+    )  # glow
+    img.alpha_composite(disc(ring_r, outline=blue + (255,), width=ring_w))
+    img.alpha_composite(
+        disc(big * 0.24, fill=blue + (120,)).filter(ImageFilter.GaussianBlur(big * 0.05))
+    )
+    img.alpha_composite(disc(big * 0.17, fill=blue + (255,)))
+    img.alpha_composite(disc(big * 0.08, fill=(225, 246, 255, 255)))
+    return img.resize((size, size), Image.LANCZOS)
+
+
+def save_icon() -> None:
+    """Rewritten each start, so the window and shortcuts pick up icon changes."""
+    sizes = (16, 20, 24, 32, 40, 48, 64, 256)
+    images = [make_icon(n) for n in sizes]  # each size drawn on its own: crisp when small
+    images[-1].save(ICON_FILE, sizes=[(n, n) for n in sizes], append_images=images[:-1])
 
 
 def dark_title_bar(hwnd: int) -> None:
@@ -139,6 +155,13 @@ class App:
         if self.quitting:
             return True
         self.window.hide()
+        if not self._load_state().get("tray_hint_shown"):
+            self.tray.notify(
+                "Still here and listening, sir. Open me from the Start menu, the taskbar, or the"
+                " blue circle by the clock (under ^).",
+                "JARVIS",
+            )
+            self._update_state(tray_hint_shown=True)
         return False
 
     def show(self) -> None:
@@ -156,12 +179,13 @@ class App:
         except (FileNotFoundError, ValueError):
             return {}
 
+    def _update_state(self, **values) -> None:
+        STATE_FILE.write_text(json.dumps({**self._load_state(), **values}))
+
     def _save_state(self) -> None:
         w = self.window
         if w.width and w.height:
-            STATE_FILE.write_text(
-                json.dumps({"width": w.width, "height": w.height, "x": w.x, "y": w.y})
-            )
+            self._update_state(width=w.width, height=w.height, x=w.x, y=w.y)
 
     # --- tray ---------------------------------------------------------------------------------
 
@@ -245,8 +269,7 @@ def main() -> None:
         show_running_instance()
         return
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
-    if not ICON_FILE.exists():
-        make_icon().save(ICON_FILE, sizes=[(16, 16), (32, 32), (48, 48), (256, 256)])
+    save_icon()
     url, token = (args.url.rstrip("/"), args.token) if args.url else read_config()
     App(url, token, start_hidden=args.tray).run()
 
