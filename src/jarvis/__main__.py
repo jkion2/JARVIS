@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import sys
+import time as time_module
 from datetime import time as Time
 from typing import TYPE_CHECKING
 
@@ -115,11 +116,15 @@ async def run(settings: Settings) -> None:
 
             lexicon = Lexicon(db)
 
+            names_learned_at = [0.0]
+
             async def learn_names_on_pc() -> None:
                 """Read Spotify's and Discord's windows (if open) for names, without
-                touching them, so JARVIS knows sir's playlists and servers in advance."""
-                if not hub.pc.connected:
+                touching them, so JARVIS knows sir's playlists and servers in advance.
+                Checked every minute; runs as soon as the PC connects, then every 30 min."""
+                if not hub.pc.connected or time_module.monotonic() - names_learned_at[0] < 1800:
                     return
+                names_learned_at[0] = time_module.monotonic()
                 for app in ("spotify", "discord"):
                     try:
                         seen = await hub.pc.call("ui_elements", wait=30, app=app)
@@ -170,7 +175,7 @@ async def run(settings: Settings) -> None:
                 ),
                 periodic(alerts.flush, 30, "alert flush"),
                 periodic(monitor.run_once, settings.monitor_interval_seconds, "monitor"),
-                periodic(learn_names_on_pc, 1800, "learning names from the PC"),
+                periodic(learn_names_on_pc, 60, "learning names from the PC"),
             ]
             if briefing:
                 jobs.append(periodic(briefing.run_once, 30, "briefing"))
