@@ -11,13 +11,15 @@ working memory for one turn and would mostly waste context on later turns.
 """
 
 import asyncio
+import json
 import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
 
 from jarvis.clock import Clock
-from jarvis.llm import ChatMessage, LLMProvider
+from jarvis.lexicon import Lexicon
+from jarvis.llm import ChatMessage, LLMProvider, ToolCall
 from jarvis.memory import Database
 from jarvis.skills import SkillRegistry
 from jarvis.skills.base import current_user_text
@@ -66,33 +68,53 @@ VOICE_HINT = (
     "Never mention this note.)"
 )
 
-# Short spoken lines get this quick check first, so "shut the fuck up" or "hang back" works
-# however sir phrases it (a phrase list never keeps up), without the full prompt and tools.
-VOICE_INTENT_PROMPT = """\
-Classify what sir just said to his voice assistant JARVIS (speech-to-text; "mew" means \
-"mute"). Reply with one word.
+# Every message first gets this quick, structured decision (about 0.2 s). A 9B model given
+# 36 tools often *talks* about acting instead of acting; deciding first, then having code
+# run the action, means "play my playlist" can't end in an empty promise.
+ROUTER_PROMPT = """\
+You decide what JARVIS should do with sir's latest message. Reply with JSON only.
 
-QUIET = he is telling JARVIS itself to stop talking or be silent. Any wording or tone \
-counts, even one word: "mute", "enough", "shush", "zip it", "shut up", "shut the fuck up", \
-"stop talking", "quiet".
-DONE = he is finished with JARVIS for now: "hang back", "I'm all good for now", "that's \
-all", "thanks Jarvis", "never mind", "go to sleep".
-OTHER = a question or request, including muting or stopping something else ("mute \
-Discord", "pause the music", "stop the song", "how do I mute my mic?"), thanks plus a new \
-request, or just "okay".
+intent:
+- "quiet": he tells JARVIS itself to stop talking or be silent, in any words or tone \
+("shut up", "shut the fuck up", "enough", "zip it", "mute", "stop talking").
+- "done": he's finished with JARVIS for now ("hang back", "I'm all good for now", "that's \
+all", "thanks Jarvis", "never mind", "go to sleep").
+- "pc": he wants something done or checked in an app or website on his PC: play, pause or \
+skip music, anything about Spotify (including "what's playing?", "what playlist is on?"), \
+open a Discord DM, server \
+or channel, open an app or a web page, click or change something in an app. Also when he \
+complains a PC task didn't happen or says to try again.
+- "answer": everything else: questions, chat, weather, reminders, calendar, to-dos, his \
+code projects, remembering things, telling you a name was misheard without a new task.
+
+task: for "pc" only: the complete task in plain words, with the exact names. If he refers \
+back ("try again", "you didn't play it", "no, Ol' reliable"), rebuild the task from the \
+conversation with any correction applied. Use the name hints: they say what misheard \
+words really are. Empty for other intents.
 """
-INTENT_MAX_WORDS = 14
-INTENT_ACTIONS = {
-    "QUIET": ("", "mute"),
-    "MUTE": ("", "mute"),  # the model sometimes answers with the word itself
-    "DONE": ("Very good, sir.", "stand_by"),
+ROUTER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "intent": {"type": "string", "enum": ["quiet", "done", "pc", "answer"]},
+        "task": {"type": "string"},
+    },
+    "required": ["intent", "task"],
 }
+ROUTER_HISTORY = 4  # earlier messages the router sees, for "try again" and corrections
+# Questions about what's playing are answered by looking at Spotify; the router sometimes
+# misses them, so code catches them too.
+NOW_PLAYING_QUESTION = re.compile(
+    r"\b(what|which|who)('?s| is)?\b.*\b(playing|playlist|song|track|on spotify)\b",
+    re.IGNORECASE,
+)
 
-# A reply that says it did something. If no tool ran this turn, the model is imitating
-# earlier "Done, sir." replies rather than acting: nudge it once to really do it.
+# A reply that says it did (or will do) something. If no tool ran this turn, the model is
+# imitating earlier replies rather than acting: nudge it once to really do it.
 CLAIMS_ACTION = re.compile(
-    r"^\W*(done|opening|opened|playing|now playing|started|starting|launching|launched|"
-    r"paused|pausing|skipping|skipped|closing|closed|stopped|set|added|queued)\b",
+    r"^\W*(?:sure,?\s*|okay,?\s*|certainly,?\s*|of course,?\s*)?(done|opening|opened|playing|"
+    r"now playing|started|starting|launching|launched|paused|pausing|skipping|skipped|"
+    r"closing|closed|stopped|set|added|queued|i'?ll|i will|i'?m going to|let me|"
+    r"i'?m (?:checking|looking|opening|playing|starting))\b",
     re.IGNORECASE,
 )
 NOT_DONE_NUDGE = (
@@ -115,8 +137,10 @@ class Brain:
         history_messages: int,
         max_tool_rounds: int,
         context: Callable[[], Awaitable[str | None]] | None = None,
+        lexicon: Lexicon | None = None,
     ) -> None:
         self.context = context  # extra per-turn context, e.g. sir's window
+        self.lexicon = lexicon  # sir's names, to fix misheard ones
         self.llm = llm
         self.db = db
         self.skills = skills
@@ -142,29 +166,77 @@ class Brain:
     ) -> tuple[str, str | None]:
         """Generate a reply. Raises LLMUnavailableError if the model can't be reached.
 
-        `spoken=True` marks a message from a live voice call, so the reply is short and
-        free of formatting that can't be read aloud. For spoken lines, the action says when
-        sir told JARVIS to go quiet ("mute": until he turns the mic back on) or that he's
-        done for now ("stand_by": until he says "JARVIS"); the voice server acts on it.
+        First a quick decision (_route): be quiet, stand by, do something on the PC, or
+        answer. PC tasks are run by code (operate_pc) and the reply says what really
+        happened. `spoken=True` marks a voice message: short replies, and the action says
+        when sir told JARVIS to go quiet ("mute": until he turns the mic back on) or that
+        he's done for now ("stand_by": until he says "JARVIS"); the voice server acts on it.
         """
         async with self._lock:  # Discord and a voice call may both be talking to JARVIS
-            if spoken and len(text.split()) <= INTENT_MAX_WORDS:
-                intent = await self._voice_intent(text)
-                if intent:
-                    log.info("Voice intent %s: %s", intent[1], text)
-                    return intent
+            intent, task = await self._route(user_id, text)
+            if spoken and intent == "quiet":
+                log.info("Going quiet: %s", text)
+                return "", "mute"
+            if spoken and intent == "done":
+                log.info("Standing by: %s", text)
+                return "Very good, sir.", "stand_by"
+            if intent == "pc" and task and self.skills.get("operate_pc"):
+                return await self._do_on_pc(user_id, text, task), None
             return await self._respond(user_id, text, spoken), None
 
-    async def _voice_intent(self, text: str) -> tuple[str, str] | None:
+    async def _route(self, user_id: int, text: str) -> tuple[str, str]:
+        """("quiet" | "done" | "pc" | "answer", the task for "pc")."""
+        history = await self.db.recent_messages(user_id, ROUTER_HISTORY)
+        earlier = "\n".join(f"{m.role}: {m.content[:200]}" for m in history) or "(none)"
+        hints = await self.lexicon.hint(text) if self.lexicon else ""
+        prompt = (
+            f"Earlier messages:\n{earlier}\n\n"
+            f"Name hints: {hints or 'none'}\n\n"
+            f"Sir's latest message: {text}"
+        )
         response = await self.llm.chat(
             [
-                ChatMessage(role="system", content=VOICE_INTENT_PROMPT),
-                ChatMessage(role="user", content=text),
+                ChatMessage(role="system", content=ROUTER_PROMPT),
+                ChatMessage(role="user", content=prompt),
             ],
             [],
+            schema=ROUTER_SCHEMA,
         )
-        word = response.message.content.strip().upper().strip(".:*` ")
-        return INTENT_ACTIONS.get(word.split()[0] if word else "")
+        try:
+            decision = json.loads(response.message.content)
+            intent, task = str(decision.get("intent", "answer")), str(decision.get("task", ""))
+        except (ValueError, AttributeError):
+            log.warning("Router gave non-JSON: %r", response.message.content[:100])
+            return "answer", ""
+        if intent == "answer" and NOW_PLAYING_QUESTION.search(text):
+            intent, task = "pc", f"{text.strip().rstrip('?.')} (in Spotify)?"
+        log.info("Route: %s %s", intent, f"({task})" if task else "")
+        return intent, task.strip()
+
+    async def _do_on_pc(self, user_id: int, text: str, task: str) -> str:
+        """Run the task on the PC, then answer from what actually happened."""
+        operate = self.skills.get("operate_pc")
+        if self.lexicon and operate is not None:  # read the app's lists first, then fix names
+            await operate._learn_app_names(task)  # type: ignore[attr-defined]
+        if self.lexicon:
+            fixed = await self.lexicon.correct(task)
+            if fixed != task:
+                log.info("Names fixed: %r -> %r", task, fixed)
+                task = fixed
+        result = await self.skills.execute(ToolCall("operate_pc", {"task": task}))
+        log.info("PC task %r -> %s", task, result.splitlines()[0][:200])
+        first = result.splitlines()[0] if result else ""
+        if first.startswith("Done:"):
+            reply = first.removeprefix("Done:").strip() or "Done, sir."
+        elif first.startswith("Couldn't"):
+            reply = f"I couldn't, sir. {first.split(':', 1)[-1].strip()}"
+        elif first.startswith(("Stopped", "Ran out")):
+            reply = "I tried, sir, but couldn't get it done. It may need you to have a look."
+        else:
+            reply = first or "That didn't work, sir."
+        await self.db.add_message(user_id, "user", text)
+        await self.db.add_message(user_id, "assistant", reply)
+        return reply
 
     async def _respond(self, user_id: int, text: str, spoken: bool) -> str:
         current_user_text.set(text)

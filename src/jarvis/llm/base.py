@@ -62,8 +62,15 @@ class LLMProvider(Protocol):
 
     name: str
 
-    async def chat(self, messages: list[ChatMessage], tools: list[ToolSpec]) -> LLMResponse:
-        """Send the conversation; return the model's next message.
+    async def chat(
+        self,
+        messages: list[ChatMessage],
+        tools: list[ToolSpec],
+        *,
+        schema: dict[str, Any] | None = None,
+    ) -> LLMResponse:
+        """Send the conversation; return the model's next message. With `schema` (a JSON
+        schema), the reply's content is JSON that fits it (structured output).
 
         Raises LLMUnavailableError if the backend can't be reached.
         """

@@ -7,6 +7,7 @@ Both machines share one conversation history this way.
 Binds to localhost; `tailscale serve` publishes it over HTTPS to my own devices only, and
 every request needs the shared access code.
 
+    GET  /lexicon  -> {"names": [...]}  sir's names, for the speech-to-text
     POST /respond  {"text": "...", "spoken": true}  ->  {"reply": "...", "action": null}
                    (action: "mute" or "stand_by" when sir told JARVIS to go quiet)
                    503 if the LLM is unreachable, 401 without the right token
@@ -56,6 +57,7 @@ class BrainAPI:
         app = web.Application(client_max_size=64 * 1024)
         app.router.add_post("/respond", self._respond)
         app.router.add_post("/warmup", self._warmup)
+        app.router.add_get("/lexicon", self._lexicon)
         if self.hub:
             HubWeb(
                 self.hub, self.brain, self.owner_id, self._authorized, self.hub_config
@@ -86,6 +88,13 @@ class BrainAPI:
         self._background.add(task)
         task.add_done_callback(self._background.discard)
         return web.json_response({"ok": True}, status=202)
+
+    async def _lexicon(self, request: web.Request) -> web.Response:
+        """Sir's names, so the voice server's speech-to-text expects them."""
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        lexicon = getattr(self.brain, "lexicon", None)
+        return web.json_response({"names": await lexicon.names() if lexicon else []})
 
     async def _respond(self, request: web.Request) -> web.Response:
         if not self._authorized(request):

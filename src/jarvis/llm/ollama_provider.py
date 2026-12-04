@@ -31,12 +31,19 @@ class OllamaProvider:
         self._think = think
         self._keep_alive = keep_alive
 
-    async def chat(self, messages: list[ChatMessage], tools: list[ToolSpec]) -> LLMResponse:
+    async def chat(
+        self,
+        messages: list[ChatMessage],
+        tools: list[ToolSpec],
+        *,
+        schema: dict[str, Any] | None = None,
+    ) -> LLMResponse:
         try:
             response = await self._client.chat(
                 model=self.model,
                 messages=[_to_ollama_message(m) for m in messages],
                 tools=[_to_ollama_tool(t) for t in tools] or None,
+                format=schema,
                 think=self._think,
                 options=self._options,
                 keep_alive=self._keep_alive,

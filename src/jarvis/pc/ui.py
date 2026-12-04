@@ -265,6 +265,47 @@ def _element(element_id: int) -> Any:
 # --- doing ---------------------------------------------------------------------------------------
 
 
+# Lists whose entries are things sir asks for by name. Their labels can be hidden (Discord's
+# server names are tooltip text), so they're read even when off screen.
+NAME_LISTS = {"servers", "your library", "direct messages", "playlists", "library"}
+
+
+@on_ui_thread
+def op_ui_names(app: str) -> list[str]:
+    """Names in an app's lists (servers, playlists, DMs), read only: nothing is clicked."""
+    import uiautomation as auto
+
+    win = _find_window(app)
+    _check_allowed(win)
+    names: list[str] = []
+
+    def walk(ctrl: Any, depth: int, inside: bool) -> None:
+        if depth > 45 or len(names) >= 300:
+            return
+        try:
+            children = ctrl.GetChildren()
+        except Exception:
+            return
+        for child in children:
+            try:
+                name = (child.Name or "").strip()
+                kind = child.ControlTypeName
+            except Exception:
+                continue
+            here = inside or (kind in ("GroupControl", "ListControl", "TreeControl")
+                              and name.lower() in NAME_LISTS)  # fmt: skip
+            if here and name and kind in ("TextControl", "ListItemControl", "TreeItemControl",
+                                           "HyperlinkControl", "DataItemControl"):  # fmt: skip
+                label = name.removeprefix("Unread messages, ")
+                if label not in names:
+                    names.append(label)
+            walk(child, depth + 1, here)
+
+    del auto  # (imported for the COM setup in on_ui_thread)
+    walk(win, 0, False)
+    return names
+
+
 @on_ui_thread
 def op_ui_focus(app: str) -> str:
     win = _find_window(app)
@@ -397,6 +438,7 @@ def _cursor_back(fn):
 
 OPS = {
     "ui_elements": op_ui_elements,
+    "ui_names": op_ui_names,
     "ui_focus": op_ui_focus,
     "ui_click": _cursor_back(op_ui_click),
     "ui_type": _cursor_back(op_ui_type),

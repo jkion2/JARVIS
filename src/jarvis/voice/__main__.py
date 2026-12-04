@@ -42,6 +42,31 @@ def remote_brain(http: httpx.AsyncClient, url: str, token: str):
     return respond
 
 
+HOTWORDS_MAX_CHARS = 400  # Whisper's prompt is short; the most recently seen names first
+LEXICON_REFRESH_SECONDS = 600
+
+
+async def keep_names_fresh(stt: WhisperSTT, http: httpx.AsyncClient, url: str, token: str):
+    """Teach Whisper sir's names (from the brain's lexicon), and keep them current."""
+    while True:
+        try:
+            resp = await http.get(
+                f"{url.rstrip('/')}/lexicon", headers={"Authorization": f"Bearer {token}"}
+            )
+            resp.raise_for_status()
+            words, size = [], 0
+            for name in resp.json().get("names", []):
+                size += len(name) + 2
+                if size > HOTWORDS_MAX_CHARS:
+                    break
+                words.append(name)
+            stt.hotwords = ", ".join(words) or None
+            log.info("Whisper now expects %d of sir's names", len(words))
+        except (httpx.HTTPError, ValueError) as exc:
+            log.warning("Couldn't fetch sir's names: %s", exc)
+        await asyncio.sleep(LEXICON_REFRESH_SECONDS)
+
+
 def remote_warmup(http: httpx.AsyncClient, url: str, token: str):
     async def warmup() -> None:
         try:
@@ -74,10 +99,12 @@ async def run(settings: Settings) -> None:
             on_call_start=remote_warmup(http, settings.brain_url, brain_token),
         )  # fmt: skip
         await server.start()
+        names = asyncio.create_task(keep_names_fresh(stt, http, settings.brain_url, brain_token))
         log.info("Voice-only mode: brain at %s", settings.brain_url)
         try:
             await asyncio.Event().wait()  # run until Ctrl+C
         finally:
+            names.cancel()
             await server.stop()
 
 

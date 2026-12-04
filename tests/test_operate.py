@@ -92,7 +92,7 @@ async def test_clicking_play_is_done_when_it_turns_to_pause(ctx: SkillContext) -
     pc = ScriptedPC(["[1] Button: Play Ol' reliable", "[7] Button: Pause Ol' reliable"])
     skill = operator(ctx, pc, [step("click", n=1)])  # the model never says done itself
     out = await skill.run(OperateParams(task="Play Ol' reliable"))
-    assert out.startswith("Done: playing Ol' reliable")
+    assert out.startswith("Done: Playing Ol' reliable.")
     assert len([c for c in pc.calls if c[0] == "ui_click"]) == 1
 
 
@@ -113,7 +113,16 @@ async def test_jump_to_uses_the_apps_switcher(ctx: SkillContext) -> None:
     acts = [(op, p) for op, p in pc.calls if op != "ui_elements"]
     assert acts == [
         ("ui_focus", {"app": "discord"}),
+        ("ui_keys", {"keys": "esc"}),
         ("ui_keys", {"keys": "ctrl+k"}),
         ("ui_type", {"text": "valorshit"}),
         ("ui_keys", {"keys": "enter"}),
     ]
+
+
+async def test_questions_only_look(ctx: SkillContext) -> None:
+    pc = ScriptedPC(["[25] Button: Now playing view\n[26] Hyperlink: Me Porto Bonito"])
+    skill = operator(ctx, pc, [step("click", n=26), step("done", say="Me Porto Bonito, sir.")])
+    out = await skill.run(OperateParams(task="What's playing on Spotify?"))
+    assert out == "Done: Me Porto Bonito, sir."
+    assert not [c for c in pc.calls if c[0] == "ui_click"]  # the click was refused

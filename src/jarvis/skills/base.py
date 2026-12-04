@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from jarvis.alerts import AlertManager
     from jarvis.config import Settings
     from jarvis.google import GoogleClient
+    from jarvis.lexicon import Lexicon
     from jarvis.memory import Database
     from jarvis.monitoring import Monitor
     from jarvis.pc import PCBridge
@@ -51,6 +52,7 @@ class SkillContext:
     # Ask the vision model about a picture: (question, image bytes) -> answer.
     vision: Callable[[str, bytes], Awaitable[str]] | None = None
     llm: LLMProvider | None = None  # for skills that think in steps (operate_pc)
+    lexicon: "Lexicon | None" = None  # sir's names (playlists, servers, friends)
 
 
 # What sir said in the turn being answered: lets a skill check for a real "yes" from sir

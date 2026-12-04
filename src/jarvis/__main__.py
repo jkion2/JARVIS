@@ -20,6 +20,7 @@ from jarvis.config import Settings
 from jarvis.google import GoogleAuth, GoogleClient
 from jarvis.hub import Hub
 from jarvis.hub.web import HubWebConfig
+from jarvis.lexicon import Lexicon, clean_names, names_from_elements
 from jarvis.llm import ChatMessage, LLMUnavailableError
 from jarvis.llm.ollama_provider import OllamaProvider
 from jarvis.memory import Database
@@ -112,6 +113,22 @@ async def run(settings: Settings) -> None:
                 msg = ChatMessage(role="user", content=question, images=(image,))
                 return (await llm.chat([msg], [])).message.content.strip()
 
+            lexicon = Lexicon(db)
+
+            async def learn_names_on_pc() -> None:
+                """Read Spotify's and Discord's windows (if open) for names, without
+                touching them, so JARVIS knows sir's playlists and servers in advance."""
+                if not hub.pc.connected:
+                    return
+                for app in ("spotify", "discord"):
+                    try:
+                        seen = await hub.pc.call("ui_elements", wait=30, app=app)
+                        listed = await hub.pc.call("ui_names", wait=30, app=app)
+                    except Exception:
+                        continue  # not open, or the PC is busy
+                    names = names_from_elements(seen["elements"])
+                    await lexicon.add_names(names + clean_names(listed))
+
             ctx = SkillContext(
                 owner_id=settings.allowed_user_id,
                 db=db,
@@ -125,6 +142,7 @@ async def run(settings: Settings) -> None:
                 spotify=spotify,
                 vision=vision,
                 llm=llm,
+                lexicon=lexicon,
             )
             brain = Brain(
                 llm,
@@ -134,6 +152,7 @@ async def run(settings: Settings) -> None:
                 home=settings.home_name,
                 history_messages=settings.history_messages,
                 max_tool_rounds=settings.max_tool_rounds,
+                lexicon=lexicon,
             )
             briefing = (
                 BriefingScheduler(
@@ -151,6 +170,7 @@ async def run(settings: Settings) -> None:
                 ),
                 periodic(alerts.flush, 30, "alert flush"),
                 periodic(monitor.run_once, settings.monitor_interval_seconds, "monitor"),
+                periodic(learn_names_on_pc, 1800, "learning names from the PC"),
             ]
             if briefing:
                 jobs.append(periodic(briefing.run_once, 30, "briefing"))

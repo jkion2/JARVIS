@@ -51,6 +51,8 @@ class WhisperSTT:
         self.language = language
         self._model = None
         self._lock = asyncio.Lock()  # one transcription at a time on the GPU
+        # Sir's names (playlists, servers, friends), so "Ol' reliable" isn't "All Reliable".
+        self.hotwords: str | None = None
 
     def load(self) -> None:
         """Load the model (downloads ~1.6 GB the first time) and warm up the GPU."""
@@ -80,6 +82,7 @@ class WhisperSTT:
             vad_filter=True,  # Silero VAD drops non-speech (coughs, music, echo)
             condition_on_previous_text=False,
             without_timestamps=True,
+            hotwords=self.hotwords,
         )
         text = " ".join(s.text.strip() for s in segments if s.no_speech_prob < 0.6).strip()
         return "" if text.lower() in HALLUCINATIONS else text

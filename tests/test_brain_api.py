@@ -10,7 +10,7 @@ class FakeLLM:
     def __init__(self) -> None:
         self.warmed = 0
 
-    async def chat(self, messages, tools):
+    async def chat(self, messages, tools, *, schema=None):
         self.warmed += 1
 
 

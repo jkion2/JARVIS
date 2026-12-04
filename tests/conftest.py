@@ -23,18 +23,35 @@ NOW_UTC = datetime(2026, 12, 2, 19, 30, tzinfo=UTC)
 
 
 class FakeLLM:
-    """Returns pre-scripted responses in order, and records what it was sent."""
+    """Returns pre-scripted responses in order, and records what it was sent.
+
+    Structured-output calls (the brain's router) are answered separately, from `routes`
+    (dicts like {"intent": "pc", "task": "..."}); by default the router says "answer".
+    """
 
     name = "fake"
 
-    def __init__(self, responses: list[ChatMessage], available: bool = True) -> None:
+    def __init__(
+        self,
+        responses: list[ChatMessage],
+        available: bool = True,
+        routes: list[dict] | None = None,
+    ) -> None:
         self._responses = list(responses)
         self.available = available
+        self.routes = list(routes or [])
+        self.routed: list[list[ChatMessage]] = []
         self.calls: list[tuple[list[ChatMessage], list[ToolSpec]]] = []
 
-    async def chat(self, messages: list[ChatMessage], tools: list[ToolSpec]) -> LLMResponse:
+    async def chat(
+        self, messages: list[ChatMessage], tools: list[ToolSpec], *, schema: dict | None = None
+    ) -> LLMResponse:
         if not self.available:
             raise LLMUnavailableError("fake is offline")
+        if schema is not None:
+            self.routed.append(list(messages))
+            route = self.routes.pop(0) if self.routes else {"intent": "answer", "task": ""}
+            return LLMResponse(message=ChatMessage(role="assistant", content=json.dumps(route)))
         self.calls.append((list(messages), list(tools)))
         return LLMResponse(message=self._responses.pop(0))
 

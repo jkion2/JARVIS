@@ -105,28 +105,59 @@ async def test_offline_llm_raises_and_saves_nothing(db, ctx, clock) -> None:
 
 
 @pytest.mark.parametrize(
-    ("verdict", "expected"),
-    [("QUIET", ("", "mute")), ("DONE.", ("Very good, sir.", "stand_by"))],
+    ("intent", "expected"),
+    [("quiet", ("", "mute")), ("done", ("Very good, sir.", "stand_by"))],
 )
-async def test_spoken_quiet_and_done_skip_the_full_answer(db, ctx, clock, verdict, expected):
-    llm = FakeLLM([ChatMessage(role="assistant", content=verdict)])
+async def test_spoken_quiet_and_done_skip_the_full_answer(db, ctx, clock, intent, expected):
+    llm = FakeLLM([], routes=[{"intent": intent, "task": ""}])
     brain = make_brain(llm, db, ctx, clock)
     assert await brain.respond_with_action(OWNER, "shut the fuck up", spoken=True) == expected
-    assert len(llm.calls) == 1 and llm.calls[0][1] == []  # one quick check, no tools
+    assert llm.calls == []  # only the quick decision, no full answer
     assert await db.recent_messages(OWNER, 10) == []  # nothing to remember
 
 
-async def test_spoken_other_gets_a_normal_answer(db, ctx, clock) -> None:
-    llm = FakeLLM(
-        [
-            ChatMessage(role="assistant", content="OTHER"),
-            ChatMessage(role="assistant", content="Sunny, sir."),
-        ]
-    )
+async def test_typed_quiet_is_just_answered(db, ctx, clock) -> None:
+    llm = FakeLLM([ChatMessage(role="assistant", content="Hi.")], routes=[{"intent": "quiet"}])
+    assert await make_brain(llm, db, ctx, clock).respond(OWNER, "shut up") == "Hi."
+
+
+async def test_pc_tasks_are_run_by_code_not_promised(db, ctx, clock) -> None:
+    from jarvis.skills import Skill
+    from jarvis.skills.base import NoParams  # noqa: F401
+
+    ran: list[str] = []
+
+    class FakeOperate(Skill):
+        name = "operate_pc"
+        description = "x"
+
+        from pydantic import BaseModel
+
+        class Params(BaseModel):
+            task: str
+
+        async def run(self, params) -> str:  # type: ignore[no-untyped-def]
+            ran.append(params.task)
+            return "Done: Playing Ol' reliable."
+
+    task = "Play Ol' reliable in Spotify"
+    llm = FakeLLM([], routes=[{"intent": "pc", "task": task}])
     brain = make_brain(llm, db, ctx, clock)
-    assert await brain.respond_with_action(OWNER, "weather?", spoken=True) == ("Sunny, sir.", None)
-    typed = FakeLLM([ChatMessage(role="assistant", content="Hi.")])  # typed: no check
-    assert await make_brain(typed, db, ctx, clock).respond(OWNER, "shut up") == "Hi."
+    brain.skills = SkillRegistry([FakeOperate(ctx)])
+    reply = await brain.respond(OWNER, "play all reliable on spotify", spoken=True)
+    assert ran == [task] and reply == "Playing Ol' reliable."
+    assert llm.calls == []  # no chance to just talk about it
+    stored = [m.content for m in await db.recent_messages(OWNER, 10)]
+    assert stored == ["play all reliable on spotify", "Playing Ol' reliable."]
+
+
+async def test_the_router_sees_recent_messages_for_try_again(db, ctx, clock) -> None:
+    await db.add_message(OWNER, "user", "play Ol' reliable")
+    await db.add_message(OWNER, "assistant", "I couldn't, sir.")
+    llm = FakeLLM([ChatMessage(role="assistant", content="Ok.")])
+    await make_brain(llm, db, ctx, clock).respond(OWNER, "try again")
+    prompt = llm.routed[0][-1].content
+    assert "user: play Ol' reliable" in prompt and "Sir's latest message: try again" in prompt
 
 
 async def test_claiming_done_without_a_tool_gets_one_nudge(db, ctx, clock) -> None:
@@ -149,3 +180,12 @@ async def test_plain_answers_are_not_nudged(db, ctx, clock) -> None:
     assert (
         await make_brain(llm, db, ctx, clock).respond(OWNER, "capital of France?") == "Paris, sir."
     )
+
+
+async def test_whats_playing_goes_to_the_pc_even_if_the_router_misses_it(db, ctx, clock):
+    from jarvis.brain import NOW_PLAYING_QUESTION
+
+    assert NOW_PLAYING_QUESTION.search("What playlist is currently on Spotify right now?")
+    assert NOW_PLAYING_QUESTION.search("what's playing")
+    assert not NOW_PLAYING_QUESTION.search("what's the weather")
+    assert not NOW_PLAYING_QUESTION.search("play my playlist")

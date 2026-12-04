@@ -63,6 +63,9 @@ Respond = Callable[[str], Awaitable["str | Reply"]]
 # Whisper spells the name a few ways; this also catches "Jervis" and "Jarvus".
 WAKE_WORD = re.compile(r"\bj[ae]rv[iu]s\b", re.IGNORECASE)
 ENGAGE_SECONDS = 60.0
+# If the answer takes longer than this (it's doing something on the PC), say so first.
+HOLD_ON_SECONDS = 2.5
+HOLD_ON = "One moment, sir."
 
 
 # Whisper hears a throat-clear or "hmm" as these; on their own they're not speech.
@@ -248,7 +251,11 @@ class VoiceSession:
             # finished and saved to history (it may have set a reminder); only speech stops.
             reply_task = asyncio.ensure_future(self.respond(text))
             reply_task.add_done_callback(_log_failure)
-            answer = await asyncio.shield(reply_task)
+            try:
+                answer = await asyncio.wait_for(asyncio.shield(reply_task), HOLD_ON_SECONDS)
+            except TimeoutError:
+                await self._speak(HOLD_ON)
+                answer = await asyncio.shield(reply_task)
             reply = answer if isinstance(answer, Reply) else Reply(answer)
             t_llm = time.perf_counter() - t0 - t_stt
             if reply.action == "mute":
