@@ -29,11 +29,7 @@ voice = [
     # Pinned: faster-qwen3-tts needs >=5.15, and 5.24 breaks its tokenizer.
     "transformers==5.15.1",
 ]
-desktop = [
-    "pillow>=11 ; sys_platform == 'win32'",
-    "pystray>=0.19 ; sys_platform == 'win32'",
-    "pywebview>=6 ; sys_platform == 'win32'",
-]
+desktop = []
 
 [build-system]
 requires = ["hatchling"]
@@ -55,8 +51,18 @@ target-version = "py312"
 select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC"]
 
 [dependency-groups]
+desktop = [
+    "pillow>=11 ; sys_platform == 'win32'",
+    "pystray>=0.19 ; sys_platform == 'win32'",
+    "pywebview>=6 ; sys_platform == 'win32'",
+]
 dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "ruff>=0.17.6",
 ]
+
+[tool.uv]
+# The desktop window's libraries (Windows-only markers, so the laptop gets nothing extra) are
+# installed by a plain `uv sync`, so a later sync can't silently remove them.
+default-groups = ["dev", "desktop"]

@@ -62,6 +62,33 @@ def dark_title_bar(hwnd: int) -> None:
         dwm.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(v), ctypes.sizeof(v))
 
 
+def show_running_instance() -> None:
+    """JARVIS is already running (maybe hidden in the tray): bring its window forward.
+
+    Matched by title AND window class, since an Explorer window on the JARVIS folder is
+    also titled "JARVIS"; pywebview's windows are WinForms ones.
+    """
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    found: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def check(hwnd, _):
+        title, cls = ctypes.create_unicode_buffer(64), ctypes.create_unicode_buffer(128)
+        user32.GetWindowTextW(hwnd, title, 64)
+        user32.GetClassNameW(hwnd, cls, 128)
+        if title.value == "JARVIS" and cls.value.startswith("WindowsForms"):
+            found.append(hwnd)
+            return False
+        return True
+
+    user32.EnumWindows(check, 0)
+    for hwnd in found:
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE: shows it if hidden, un-minimises it
+        user32.SetForegroundWindow(hwnd)
+
+
 def single_instance() -> bool:
     """False if JARVIS is already running (a named mutex, released when this process exits)."""
     ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\JARVIS.Hub")
@@ -215,6 +242,7 @@ def main() -> None:
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
     )
     if not single_instance():
+        show_running_instance()
         return
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     if not ICON_FILE.exists():

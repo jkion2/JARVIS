@@ -1263,6 +1263,7 @@ wheels = [
 name = "jarvis"
 version = "0.1.0"
 source = { editable = "." }
+default-groups = ["desktop", "dev"]
 dependencies = [
     { name = "aiohttp" },
     { name = "aiosqlite" },
@@ -1276,11 +1277,6 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-desktop = [
-    { name = "pillow", marker = "sys_platform == 'win32'" },
-    { name = "pystray", marker = "sys_platform == 'win32'" },
-    { name = "pywebview", marker = "sys_platform == 'win32'" },
-]
 voice = [
     { name = "faster-qwen3-tts" },
     { name = "faster-whisper" },
@@ -1289,6 +1285,11 @@ voice = [
 ]
 
 [package.dev-dependencies]
+desktop = [
+    { name = "pillow", marker = "sys_platform == 'win32'" },
+    { name = "pystray", marker = "sys_platform == 'win32'" },
+    { name = "pywebview", marker = "sys_platform == 'win32'" },
+]
 dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -1306,17 +1307,19 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "nvidia-cublas-cu12", marker = "sys_platform == 'linux' and extra == 'voice'", specifier = ">=12.9.3.13" },
     { name = "ollama", specifier = ">=0.6.4" },
-    { name = "pillow", marker = "sys_platform == 'win32' and extra == 'desktop'", specifier = ">=11" },
     { name = "psutil", specifier = ">=7.2.2" },
     { name = "pydantic-settings", specifier = ">=2.16.3" },
-    { name = "pystray", marker = "sys_platform == 'win32' and extra == 'desktop'", specifier = ">=0.19" },
-    { name = "pywebview", marker = "sys_platform == 'win32' and extra == 'desktop'", specifier = ">=6" },
     { name = "transformers", marker = "extra == 'voice'", specifier = "==5.15.1" },
     { name = "tzdata", specifier = ">=2026.6" },
 ]
 provides-extras = ["voice", "desktop"]
 
 [package.metadata.requires-dev]
+desktop = [
+    { name = "pillow", marker = "sys_platform == 'win32'", specifier = ">=11" },
+    { name = "pystray", marker = "sys_platform == 'win32'", specifier = ">=0.19" },
+    { name = "pywebview", marker = "sys_platform == 'win32'", specifier = ">=6" },
+]
 dev = [
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-asyncio", specifier = ">=1.5.0" },

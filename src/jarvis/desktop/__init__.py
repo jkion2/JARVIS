@@ -5,7 +5,7 @@ built into Windows 11, so there's no address bar or tabs, and Windows shows "JAR
 its own icon. (A compiled .exe would need code signing to get past Smart App Control;
 Python itself is already trusted on this PC.)
 
-    uv sync --extra desktop
+    uv sync
     .venv\\Scripts\\pythonw.exe -m jarvis.desktop [--tray]
 
 Closing the window hides it to the tray, so JARVIS keeps listening; "Quit" in the tray menu
