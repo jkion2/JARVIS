@@ -43,15 +43,66 @@ $("token-form").addEventListener("submit", (e) => {
   boot();
 });
 
+// --- the orb ----------------------------------------------------------------------------
+// Loudness (0..1) of whatever JARVIS is doing: its own speech, or sir's voice while it listens.
+function rms(analyser) {
+  if (!analyser) return 0;
+  const buf = new Float32Array(analyser.fftSize);
+  analyser.getFloatTimeDomainData(buf);
+  let sum = 0;
+  for (const v of buf) sum += v * v;
+  return Math.sqrt(sum / buf.length);
+}
+const orb = new Orb($("orb"), () => {
+  if (voice.playing) return Math.min(1, rms(voice.outLevel) * 5);
+  if (voice.server === "hearing" && !voice.muted) return Math.min(1, rms(voice.inLevel) * 6);
+  return 0;
+});
+
 // --- conversation -----------------------------------------------------------------------
+// The latest exchange shows as captions under the orb; the full history is one click away.
+let captionTimer;
+function caption(role, text) {
+  clearTimeout(captionTimer);
+  if (role === "user") {
+    $("cap-you").textContent = text;
+    $("cap-jarvis").textContent = "";
+  } else {
+    $("cap-jarvis").textContent = text;
+    captionTimer = setTimeout(() => { $("cap-you").textContent = ""; $("cap-jarvis").textContent = ""; }, 45_000);
+  }
+}
+
 function addLine(role, text, extra = "") {
   const div = document.createElement("div");
   div.className = `line ${role} ${extra}`.trim();
   div.textContent = text;
   $("log").appendChild(div);
-  div.scrollIntoView({ block: "end", behavior: "smooth" });
+  div.scrollIntoView({ block: "end" });
+  if (text !== "…") caption(role, text);
   return div;
 }
+
+function setReply(div, text) {
+  div.textContent = text;
+  div.classList.remove("pending");
+  caption("assistant", text);
+}
+
+$("history").addEventListener("click", () => {
+  const open = $("log").hidden;
+  $("log").hidden = !open;
+  $("history").setAttribute("aria-pressed", String(open));
+  if (open) $("log").scrollTop = $("log").scrollHeight;
+});
+
+const PANELS_KEY = "jarvis_hub_panels_hidden";
+function setPanels(hidden) {
+  document.body.classList.toggle("panels-hidden", hidden);
+  localStorage.setItem(PANELS_KEY, hidden ? "1" : "");
+}
+setPanels(!!localStorage.getItem(PANELS_KEY));
+$("panels").addEventListener("click", () => setPanels(!document.body.classList.contains("panels-hidden")));
 
 $("ask").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -60,14 +111,18 @@ $("ask").addEventListener("submit", async (e) => {
   $("text").value = "";
   addLine("user", text);
   const pending = addLine("assistant", "…", "pending");
+  typing = true;
+  renderVoice();
   try {
     const resp = await api("chat", { method: "POST", body: JSON.stringify({ text }) });
     const body = await resp.json();
-    pending.textContent = resp.ok ? body.reply : "My language model is offline at the moment, sir. Is the PC asleep?";
+    setReply(pending, resp.ok ? body.reply : "My language model is offline at the moment, sir. Is the PC asleep?");
   } catch {
-    pending.textContent = "I can't reach the laptop right now.";
+    setReply(pending, "I can't reach the laptop right now.");
   }
-  pending.classList.remove("pending");
+  typing = false;
+  renderVoice();
+  orb.flash();
   refresh(); // a reply may have changed the desk list
 });
 
@@ -193,7 +248,8 @@ function notify(item) {
 }
 
 // --- voice (PC) -------------------------------------------------------------------------
-const voice = { ctx: null, stream: null, ws: null, rate: 24000, playHead: 0, sources: new Set(),
+let typing = false; // waiting on a typed reply
+const voice = { inLevel: null, outLevel: null, out: null, ctx: null, stream: null, ws: null, rate: 24000, playHead: 0, sources: new Set(),
   playing: false, server: "listening", engaged: false, muted: false, online: false, wanted: false };
 
 const VOICE_LABELS = {
@@ -211,6 +267,7 @@ function renderVoice() {
     else s = voice.engaged ? "engaged" : "waiting";
   }
   document.body.dataset.voice = s;
+  orb.setState(typing && s !== "speaking" ? "thinking" : { off: "idle", waiting: "idle" }[s] ?? s);
   $("voice-label").textContent = VOICE_LABELS[s];
   $("mute").hidden = !voice.wanted;
   $("mute").setAttribute("aria-pressed", String(voice.muted));
@@ -240,7 +297,7 @@ function playPcm(buffer) {
   for (let i = 0; i < pcm.length; i++) data[i] = pcm[i] / 32768;
   const src = ctx.createBufferSource();
   src.buffer = audio;
-  src.connect(ctx.destination);
+  src.connect(voice.out);
   const at = voice.playHead > ctx.currentTime ? voice.playHead : ctx.currentTime + 0.25;
   src.start(at);
   voice.playHead = at + audio.duration;
@@ -269,6 +326,11 @@ async function startVoice() {
   try {
     voice.ctx = new AudioContext();
     await voice.ctx.resume();
+    // Speech goes out through an analyser, so the orb can pulse with it.
+    voice.outLevel = voice.ctx.createAnalyser();
+    voice.outLevel.fftSize = 1024;
+    voice.out = voice.outLevel;
+    voice.outLevel.connect(voice.ctx.destination);
     voice.stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
     });
@@ -279,7 +341,11 @@ async function startVoice() {
     };
     const silent = voice.ctx.createGain();
     silent.gain.value = 0;
-    voice.ctx.createMediaStreamSource(voice.stream).connect(mic).connect(silent).connect(voice.ctx.destination);
+    const source = voice.ctx.createMediaStreamSource(voice.stream);
+    source.connect(mic).connect(silent).connect(voice.ctx.destination);
+    voice.inLevel = voice.ctx.createAnalyser();
+    voice.inLevel.fftSize = 1024;
+    source.connect(voice.inLevel);
     connectVoice();
   } catch (err) {
     voice.wanted = false;
