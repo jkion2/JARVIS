@@ -87,7 +87,12 @@ class Hub:
         await self.db.kv_set(JARVIS_WOKE_KEY, self.clock.now().isoformat())
 
     async def presence(self, event: str) -> str | None:
-        """Windows reported a presence event. Returns the greeting, if one was given."""
+        """Windows reported a presence event. Returns the greeting, if one was given.
+
+        "launch" comes from the JARVIS window itself as it opens: the greeting goes back in
+        the reply rather than out to the windows listening (one of those may be the window
+        that was just closed, its connection not yet timed out).
+        """
         if event not in PRESENCE_EVENTS:
             raise ValueError(f"unknown presence event {event!r}")
         now = self.clock.now()
@@ -105,7 +110,8 @@ class Hub:
         text = await self.greeting()
         await self.db.kv_set(GREETED_KEY, now.isoformat())
         await self.db.kv_set(GREETING_OWED_KEY, None)
-        self.broadcast({"type": "greeting", "text": text}, hold_if_nobody=True)
+        if event != "launch":
+            self.broadcast({"type": "greeting", "text": text}, hold_if_nobody=True)
         log.info("Greeted sir (%s)", event)
         return text
 

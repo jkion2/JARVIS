@@ -61,13 +61,32 @@ ENGAGE_SECONDS = 60.0
 # merely mentions muting ("how do I mute my mic in Discord?") is answered, not obeyed.
 # Whisper sometimes hears a lone "mute" as "mew".
 MUTE = re.compile(
-    r"\b(mute|mew|shut up|be quiet|quiet down|silence|hush|stop talking|go quiet|pipe down)\b",
+    r"\b(mute|shut up|be quiet|quiet down|silence|hush|stop talking|go quiet|pipe down)\b",
     re.IGNORECASE,
 )
 MUTE_MAX_WORDS = 4
 
 
+# Whisper hears a throat-clear or "hmm" as these; on their own they're not speech.
+FILLERS = {
+    "hmm", "hm", "hmmm", "mm", "mmm", "mhm", "uh", "um", "uhm", "umm", "ah", "oh", "er", "erm",
+    "huh", "mew", "eh", "ahem", "cough", "coughs", "coughing", "sigh", "sighs", "clears",
+    "clearing", "throat", "laughs", "laughing", "music", "silence", "inaudible", "blank_audio",
+}  # fmt: skip
+SOUND_TAG = re.compile(r"[\[(*][^\])*]*[\])*]")  # [coughs], (clears throat), *sigh*
+# Unless it says "JARVIS", a long monologue is the TV or a video, not sir talking to JARVIS.
+MAX_UNADDRESSED_WORDS = 40
+
+
+def is_noise(text: str) -> bool:
+    words = re.findall(r"[a-z_']+", SOUND_TAG.sub(" ", text.lower()))
+    return all(w in FILLERS for w in words)
+
+
 def is_mute_command(text: str) -> bool:
+    # A lone "mew" is usually a throat-clear; "JARVIS, mew" is sir saying "mute".
+    if WAKE_WORD.search(text) and re.search(r"\bmew\b", text, re.IGNORECASE):
+        return True
     words = [w for w in re.findall(r"[a-z']+", text.lower()) if not WAKE_WORD.fullmatch(w)]
     filler = {"hey", "ok", "okay", "please", "now", "just", "yourself", "up", "can", "you"}
     return bool(MUTE.search(text)) and len([w for w in words if w not in filler]) <= MUTE_MAX_WORDS
@@ -177,8 +196,11 @@ class VoiceSession:
             if event is None:
                 continue
             if event.kind == "start":
-                if self.engaged:  # in ambient mode, room chatter mustn't cut JARVIS off
+                # Don't stop talking yet: it may be a cough or a "hmm". JARVIS stops once the
+                # sound turns out to be words meant for it (in _take_turn).
+                if self.engaged and not self.ambient:
                     await self._interrupt()
+                if self.engaged:
                     await self._send({"type": "state", "state": "hearing"})
             else:
                 prev = self._turn
@@ -198,7 +220,15 @@ class VoiceSession:
             t0 = time.perf_counter()
             text = await self.stt.transcribe(audio)
             t_stt = time.perf_counter() - t0
-            if not text:
+            if not text or is_noise(text):
+                if text:
+                    log.debug("Ignored noise: %s", text)
+                if engaged:
+                    await self._send({"type": "state", "state": "listening"})
+                return
+            addressed = bool(WAKE_WORD.search(text))
+            if self.ambient and not addressed and len(text.split()) > MAX_UNADDRESSED_WORDS:
+                log.info("Ignored a long unaddressed stretch (TV?): %.60s...", text)
                 if engaged:
                     await self._send({"type": "state", "state": "listening"})
                 return

@@ -13,7 +13,7 @@ function token() {
   const m = location.hash.match(/token=([^&]+)/);
   if (m) {
     localStorage.setItem(TOKEN_KEY, decodeURIComponent(m[1]));
-    history.replaceState(null, "", location.pathname); // don't leave it in the address bar
+    history.replaceState(null, "", location.pathname + location.search); // not in the address bar
   }
   return localStorage.getItem(TOKEN_KEY);
 }
@@ -223,6 +223,23 @@ async function listen() {
   }
 }
 
+function greet(text) {
+  if (desktop()) desktop().show(); // sir just sat down: bring the window up
+  addLine("assistant", text, "greeting");
+  say(text);
+  refresh();
+}
+
+// Opened as the JARVIS app (?app=1): ask for the greeting now; it comes back in the reply.
+async function greetOnOpen() {
+  if (!new URLSearchParams(location.search).has("app")) return;
+  try {
+    const resp = await api("presence", { method: "POST", body: JSON.stringify({ event: "launch" }) });
+    const body = await resp.json();
+    if (body.text) greet(body.text);
+  } catch {}
+}
+
 function onEvent(event) {
   if (event.type === "feed") {
     state.feed.unshift(event.item);
@@ -230,10 +247,7 @@ function onEvent(event) {
     renderFeed();
     if (event.item.level === "alert") notify(event.item);
   } else if (event.type === "greeting") {
-    if (desktop()) desktop().show(); // sir just sat down: bring the window up
-    addLine("assistant", event.text, "greeting");
-    say(event.text);
-    refresh();
+    greet(event.text);
   } else if (event.type === "desk_changed") {
     refresh();
   }
@@ -487,6 +501,7 @@ async function boot() {
     addLine("assistant", "I can't reach the laptop right now. I'll keep trying.");
   }
   listen();
+  greetOnOpen();
   // An installed app may start the mic on its own; a plain browser tab needs a click first.
   if (state.voice) startVoice();
   renderVoice();

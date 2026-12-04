@@ -104,7 +104,7 @@ async def run(settings: Settings) -> None:
                 if not hub.pc.connected:
                     return None
                 window = await hub.pc.call("context", wait=1)
-                return f"In: {window['app']} - {window['title']}"[:200]
+                return f"{window['app']}: {window['title']}"[:200]
 
             ctx = SkillContext(
                 owner_id=settings.allowed_user_id,

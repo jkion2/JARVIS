@@ -188,7 +188,7 @@ class LookParams(BaseModel):
 class LookAtScreen(PCSkill):
     name = "look_at_screen"
     description = (
-        "Look at the window sir is using on the PC (a screenshot, read by the vision model, "
+        "Look at sir's whole screen, every monitor (a screenshot, read by the vision model, "
         "then discarded). Use without asking whenever sir refers to 'this', 'here', 'my "
         "screen', an error in front of them, or anything they're looking at."
     )
@@ -205,11 +205,15 @@ class LookAtScreen(PCSkill):
         assert self.ctx.vision is not None
         image = base64.b64decode(shot["jpeg_b64"])
         prompt = (
-            f"This is a screenshot of {shot['app']} ({shot['title']}) on sir's PC. "
-            f"{params.question} Be specific: quote error messages, file names and numbers."
+            f"This is a screenshot of all of sir's monitors; the window sir is using is "
+            f"{shot['app']} ({shot['title']}). {params.question} Be specific: quote error "
+            "messages, file names and numbers."
         )
         seen = await self.ctx.vision(prompt, image)
-        return f"Window: {shot['app']} - {shot['title']}\nWhat's on screen: {seen}"
+        return (
+            f"Sir's active window: {shot['app']} - {shot['title']}\nOn screen: {seen}\n"
+            "(Use this to answer sir's question; don't narrate the whole screen.)"
+        )
 
 
 class TrackParams(BaseModel):

@@ -29,7 +29,7 @@ log = logging.getLogger(__name__)
 DOCUMENTS = Path.home() / "Documents"
 MAX_FILE_CHARS = 40_000
 MAX_LIST = 200
-SCREENSHOT_MAX_WIDTH = 1600
+SCREENSHOT_MAX_WIDTH = 2560  # wide enough for two monitors
 SECRET_PATTERNS = (
     ".env", ".env.*", "*.pem", "*.key", "*.pfx", "*.p12", "id_rsa*", "id_ed25519*",
     "*secret*", "*token*", "*credential*", "*password*", "*.kdbx",
@@ -383,10 +383,17 @@ def _capture(hwnd: int):
         user32.ReleaseDC(0, hdc_screen)
 
 
+def _capture_screens():
+    """Everything on every monitor, as sir sees it."""
+    from PIL import ImageGrab
+
+    user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))  # real pixels, not scaled
+    return ImageGrab.grab(all_screens=True)
+
+
 def op_screenshot() -> dict[str, str]:
-    hwnd = _current_window()
-    title, app = _window_info(hwnd)
-    image = _capture(hwnd)
+    title, app = _window_info(_current_window())
+    image = _capture_screens()
     if image.width > SCREENSHOT_MAX_WIDTH:
         image = image.resize(
             (SCREENSHOT_MAX_WIDTH, round(image.height * SCREENSHOT_MAX_WIDTH / image.width))

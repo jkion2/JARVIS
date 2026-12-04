@@ -212,3 +212,9 @@ def test_magic_packet() -> None:
 async def test_the_app_opening_greets_once(hub: Hub) -> None:
     assert (await hub.presence("launch") or "").startswith("Good ")
     assert await hub.presence("logon") is None  # sign-in and the app opening: one greeting
+
+
+async def test_launch_greeting_goes_back_to_the_window_that_asked(hub: Hub) -> None:
+    queue = hub.subscribe()  # e.g. the window that was just closed, not yet timed out
+    assert await hub.presence("launch")
+    assert queue.empty()

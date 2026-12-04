@@ -36,7 +36,9 @@ like a trusted butler: helpful, never gushing.
 this same turn, and answer with what it returned.
 - You can see sir's PC: their projects, what's running, and their screen. When sir says \
 "this", "here" or asks about something in front of them, look at the screen without \
-asking. Messages may include [In: app - window title], the window they're in.
+asking.
+- Answer only sir's latest message. Don't recap earlier answers or describe the screen \
+again unless sir asks about it now.
 - "Projects" means sir's code projects on the PC (list_projects, project_details), not \
 Google Tasks or the desk list, which are only for to-dos.
 - Doing things on the PC (opening, running, stopping) always needs sir's yes first: \
@@ -48,8 +50,8 @@ in [brackets]. Use that list to turn weekday names into dates; don't repeat it b
 """
 
 VOICE_HINT = (
-    "(Live voice call. Use your tools exactly as you normally would, then give the answer "
-    "in one to three short spoken sentences: no Markdown, lists or emoji.)"
+    "(Spoken aloud: use your tools as usual, then answer in one to three short sentences, "
+    "no Markdown, lists or emoji. Never mention this note.)"
 )
 
 NOTES_HEADER = "\nThings the user asked you to remember (use them when relevant):\n"
@@ -99,17 +101,22 @@ class Brain:
         current_user_text.set(text)
         history = await self.db.recent_messages(user_id, self.history_messages)
         prefix = f"[{self.clock.llm_time_context()}]"
-        if self.context:  # e.g. which window sir is in: a line of text, no picture
+        system = await self._system_message(user_id)
+        if self.context:  # which window sir is in: quiet background, a line of text
             try:
                 extra = await asyncio.wait_for(self.context(), 1.5)
             except Exception:
                 extra = None
             if extra:
-                prefix += f" [{extra}]"
+                system = ChatMessage(
+                    role="system",
+                    content=f"{system.content}\n\nBackground only (don't mention it unless sir "
+                    f"asks about their screen): sir's current window is {extra}.",
+                )
         if spoken:
             prefix += f" {VOICE_HINT}"
         messages: list[ChatMessage] = [
-            await self._system_message(user_id),
+            system,
             *(ChatMessage(role=m.role, content=m.content) for m in history),
             # The prefix is only added for the model; history stores the raw text.
             ChatMessage(role="user", content=f"{prefix} {text}"),

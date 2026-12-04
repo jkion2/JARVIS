@@ -7,7 +7,7 @@ import aiohttp.test_utils as atu
 import pytest
 from aiohttp import WSMsgType
 
-from jarvis.voice.server import UNAUTHORIZED, VoiceServer, is_mute_command
+from jarvis.voice.server import UNAUTHORIZED, VoiceServer, is_mute_command, is_noise
 from jarvis.voice.text import speakable, speech_chunks, split_sentences
 from jarvis.voice.vad import FRAME_BYTES, Endpointer, frame_db
 
@@ -347,7 +347,8 @@ async def test_ambient_mute_command_mutes_without_answering() -> None:
     ("text", "mute"),
     [
         ("mute", True),
-        ("Mew.", True),
+        ("Mew.", False),  # usually a throat-clear
+        ("Jarvis, mew.", True),
         ("Hey, Jarvis, shut up.", True),
         ("Jarvis, be quiet please", True),
         ("stop talking", True),
@@ -380,5 +381,46 @@ async def test_ambient_no_wake_word_while_the_window_is_in_front() -> None:
         assert heard == ["what's my day like", "and tomorrow?"]
         await ws.send_json({"type": "attention", "on": False})
         await drain(ws, lambda m: m == {"type": "engaged", "engaged": False})  # after the grace
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    ("text", "noise"),
+    [
+        ("Hmm.", True),
+        ("Mm-hmm.", True),
+        ("Uh, um...", True),
+        ("[coughs]", True),
+        ("(clears throat)", True),
+        ("Mew.", True),
+        ("Okay.", False),
+        ("Yes.", False),
+        ("Hmm, what time is it?", False),
+    ],
+)
+def test_is_noise(text: str, noise: bool) -> None:
+    assert is_noise(text) is noise
+
+
+async def test_ambient_ignores_noise_and_long_tv_stretches() -> None:
+    heard: list[str] = []
+
+    async def respond(text: str) -> str:
+        heard.append(text)
+        return "Certainly, sir."
+
+    tv = " ".join(["we scan faces in the stadium and pick out people in costume"] * 5)
+    client, ws = await ambient_client(["Hmm.", tv, "what's next on my calendar"], respond)
+    try:
+        await ws.send_json({"type": "attention", "on": True})
+        await ws.receive_json(timeout=2)  # engaged
+        await utter(ws)  # "Hmm."
+        await drain(ws, listening)
+        await utter(ws)  # the TV
+        await drain(ws, listening)
+        await utter(ws)
+        await drain(ws, listening)
+        assert heard == ["what's next on my calendar"]
     finally:
         await client.close()
