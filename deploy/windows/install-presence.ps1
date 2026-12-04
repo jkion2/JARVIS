@@ -45,3 +45,7 @@ foreach ($t in @(@("logon", $logon), @("unlock", $unlock), @("resume", $resume))
     "Registered: JARVIS presence ($($t[0]))"
 }
 "Done. Log: $dir\presence.log"
+
+# Open the hub with the access code in the link's #fragment (it's stored by the page, never
+# sent over the network in the URL). In Edge: ... menu > Apps > Install JARVIS.
+Start-Process "msedge.exe" "$HubUrl/hub/#token=$((Get-Content $tokenFile -Raw).Trim())"
