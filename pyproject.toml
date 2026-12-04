@@ -29,6 +29,11 @@ voice = [
     # Pinned: faster-qwen3-tts needs >=5.15, and 5.24 breaks its tokenizer.
     "transformers==5.15.1",
 ]
+desktop = [
+    "pillow>=11 ; sys_platform == 'win32'",
+    "pystray>=0.19 ; sys_platform == 'win32'",
+    "pywebview>=6 ; sys_platform == 'win32'",
+]
 
 [build-system]
 requires = ["hatchling"]

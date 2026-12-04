@@ -1,0 +1,227 @@
+"""Run the JARVIS desktop app (Windows). See __init__.py."""
+
+import argparse
+import ctypes
+import json
+import logging
+import sys
+import threading
+from pathlib import Path
+from urllib.parse import urlsplit
+
+CONFIG_DIR = Path.home() / ".jarvis"
+STATE_FILE = CONFIG_DIR / "desktop.json"  # window size and position
+ICON_FILE = CONFIG_DIR / "jarvis.ico"
+APP_ID = "JARVIS.Hub"  # groups the taskbar button as JARVIS, not Python
+ALLOWED_PERMISSIONS = ("Microphone", "Notifications")
+
+log = logging.getLogger("jarvis.desktop")
+
+
+def read_config() -> tuple[str, str]:
+    try:
+        url = (CONFIG_DIR / "hub-url").read_text().strip().rstrip("/")
+        token = (CONFIG_DIR / "hub-token").read_text().strip()
+    except FileNotFoundError:
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            "JARVIS isn't set up on this PC yet.\n\n"
+            "Run deploy\\windows\\install-presence.ps1 from the JARVIS folder first.",
+            "JARVIS",
+            0x10,
+        )
+        sys.exit(1)
+    return url, token
+
+
+def make_icon(size: int = 256):
+    """The JARVIS rings, drawn rather than shipped as a file."""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    s = size / 512
+    d.rounded_rectangle((0, 0, size - 1, size - 1), radius=int(112 * s), fill=(11, 15, 20, 255))
+    c = size / 2
+    for r, w, alpha in ((150, 22, 230), (96, 10, 115)):
+        rr = r * s
+        d.ellipse(
+            (c - rr, c - rr, c + rr, c + rr),
+            outline=(92, 200, 255, alpha),
+            width=max(1, int(w * s)),
+        )
+    d.ellipse((c - 34 * s, c - 34 * s, c + 34 * s, c + 34 * s), fill=(92, 200, 255, 255))
+    return img
+
+
+def dark_title_bar(hwnd: int) -> None:
+    """Windows 11: a dark title bar in JARVIS's background colour, so the window is one piece."""
+    dwm = ctypes.windll.dwmapi
+    for attribute, value in ((20, 1), (35, 0x00140F0B)):  # dark mode; caption colour (0x00BBGGRR)
+        v = ctypes.c_int(value)
+        dwm.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(v), ctypes.sizeof(v))
+
+
+def single_instance() -> bool:
+    """False if JARVIS is already running (a named mutex, released when this process exits)."""
+    ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\JARVIS.Hub")
+    return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+
+
+class App:
+    def __init__(self, url: str, token: str, start_hidden: bool) -> None:
+        import webview
+
+        self.webview = webview
+        self.origin = "{0.scheme}://{0.netloc}".format(urlsplit(url))
+        self.quitting = False
+        state = self._load_state()
+        self.window = webview.create_window(
+            "JARVIS",
+            f"{url}/hub/#token={token}",
+            width=state.get("width", 980),
+            height=state.get("height", 660),
+            x=state.get("x"),
+            y=state.get("y"),
+            min_size=(380, 480),
+            background_color="#0b0f14",
+            hidden=start_hidden,
+            js_api=Api(self),
+        )
+        self.window.events.closing += self._on_closing
+        self.window.events.shown += self._on_shown
+        self.tray = self._make_tray()
+
+    # --- window -----------------------------------------------------------------------------
+
+    def _on_shown(self) -> None:
+        """Taskbar and title-bar icon. WinForms only allows this on the window's own thread."""
+        try:
+            from System import Action  # type: ignore[import-not-found]
+            from System.Drawing import Icon  # type: ignore[import-not-found]
+
+            form = self.window.native
+            form.Invoke(Action(lambda: setattr(form, "Icon", Icon(str(ICON_FILE)))))
+            dark_title_bar(int(form.Handle.ToInt64()))
+        except Exception:
+            log.warning("Couldn't style the window", exc_info=True)
+
+    def _on_closing(self) -> bool:
+        """The X hides JARVIS to the tray: it keeps listening. Only "Quit" really exits."""
+        self._save_state()
+        if self.quitting:
+            return True
+        self.window.hide()
+        return False
+
+    def show(self) -> None:
+        self.window.show()
+        self.window.restore()
+
+    def quit(self) -> None:
+        self.quitting = True
+        self.tray.stop()
+        self.window.destroy()
+
+    def _load_state(self) -> dict:
+        try:
+            return json.loads(STATE_FILE.read_text())
+        except (FileNotFoundError, ValueError):
+            return {}
+
+    def _save_state(self) -> None:
+        w = self.window
+        if w.width and w.height:
+            STATE_FILE.write_text(
+                json.dumps({"width": w.width, "height": w.height, "x": w.x, "y": w.y})
+            )
+
+    # --- tray ---------------------------------------------------------------------------------
+
+    def _make_tray(self):
+        import pystray
+
+        menu = pystray.Menu(
+            pystray.MenuItem("Open JARVIS", lambda: self.show(), default=True),
+            pystray.MenuItem(
+                "Mute / unmute",
+                lambda: self.window.evaluate_js("window.jarvisToggleMute && jarvisToggleMute()"),
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Quit JARVIS", lambda: self.quit()),
+        )
+        return pystray.Icon("JARVIS", make_icon(64), "JARVIS", menu)
+
+    # --- microphone permission: only for the hub itself ------------------------------------------
+
+    def allow_hub_permissions(self) -> None:
+        """Answer WebView2's permission requests ourselves: no pop-ups, and only for the hub."""
+        from webview.platforms import edgechromium
+
+        original = edgechromium.EdgeChrome.on_webview_ready
+        origin = self.origin
+
+        def on_ready(chrome, sender, args):
+            original(chrome, sender, args)
+            from Microsoft.Web.WebView2.Core import (  # type: ignore[import-not-found]
+                CoreWebView2PermissionState as State,
+            )
+
+            def on_permission(_sender, e):
+                allowed = str(e.PermissionKind) in ALLOWED_PERMISSIONS and str(e.Uri).startswith(
+                    origin + "/"
+                )
+                e.State = State.Allow if allowed else State.Deny
+                log.info(
+                    "Permission %s for %s: %s",
+                    e.PermissionKind,
+                    e.Uri,
+                    "allowed" if allowed else "denied",
+                )
+
+            sender.CoreWebView2.PermissionRequested += on_permission
+
+        edgechromium.EdgeChrome.on_webview_ready = on_ready
+
+    def run(self) -> None:
+        self.allow_hub_permissions()
+        threading.Thread(target=self.tray.run, daemon=True, name="tray").start()
+        self.webview.start(private_mode=False, storage_path=str(CONFIG_DIR / "webview"))
+
+
+class Api:
+    """Called from the hub page as window.pywebview.api.*"""
+
+    def __init__(self, app: App) -> None:
+        self._app = app
+
+    def notify(self, title: str, body: str) -> None:
+        self._app.tray.notify(body[:250], title[:60])
+
+    def show(self) -> None:
+        self._app.show()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="JARVIS desktop app")
+    parser.add_argument("--tray", action="store_true", help="start hidden in the tray")
+    parser.add_argument("--url", help="development: another hub, e.g. http://127.0.0.1:8799")
+    parser.add_argument("--token", help="development: that hub's access code")
+    args = parser.parse_args()
+    CONFIG_DIR.mkdir(exist_ok=True)
+    logging.basicConfig(
+        filename=CONFIG_DIR / "desktop.log",
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    )
+    if not single_instance():
+        return
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    if not ICON_FILE.exists():
+        make_icon().save(ICON_FILE, sizes=[(16, 16), (32, 32), (48, 48), (256, 256)])
+    url, token = (args.url.rstrip("/"), args.token) if args.url else read_config()
+    App(url, token, start_hidden=args.tray).run()
+
+
+if __name__ == "__main__":
+    main()

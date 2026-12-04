@@ -4,6 +4,8 @@ const $ = (id) => document.getElementById(id);
 const TOKEN_KEY = "jarvis_hub_token";
 
 const state = { feed: [], desk: [], voice: null };
+// Inside the JARVIS desktop app (jarvis/desktop), Python exposes a few helpers.
+const desktop = () => window.pywebview && window.pywebview.api;
 
 // --- access code ------------------------------------------------------------------------
 // From the link (https://.../hub/#token=...) or typed once; kept in this device's storage.
@@ -173,6 +175,7 @@ function onEvent(event) {
     renderFeed();
     if (event.item.level === "alert") notify(event.item);
   } else if (event.type === "greeting") {
+    if (desktop()) desktop().show(); // sir just sat down: bring the window up
     addLine("assistant", event.text, "greeting");
     say(event.text);
     refresh();
@@ -183,7 +186,9 @@ function onEvent(event) {
 
 function notify(item) {
   // A Windows notification in the corner, only when the window isn't in front.
-  if (document.visibilityState === "visible" || Notification.permission !== "granted") return;
+  if (document.visibilityState === "visible") return;
+  if (desktop()) return desktop().notify(`JARVIS · ${item.source}`, item.title);
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
   new Notification(`JARVIS · ${item.source}`, { body: item.title, tag: `feed-${item.id}` });
 }
 
@@ -319,11 +324,13 @@ $("voice").addEventListener("click", () => {
   if (!voice.wanted) startVoice();
   if ("Notification" in window && Notification.permission === "default") Notification.requestPermission();
 });
-$("mute").addEventListener("click", () => {
+function toggleMute() {
   voice.muted = !voice.muted;
   if (voice.muted) stopPlayback();
   renderVoice();
-});
+}
+window.jarvisToggleMute = toggleMute; // the desktop app's tray menu
+$("mute").addEventListener("click", toggleMute);
 
 // --- tabs (narrow window / phone) -------------------------------------------------------
 document.querySelectorAll(".tabs button").forEach((b) =>
