@@ -22,6 +22,7 @@ from typing import Any
 from jarvis.clock import Clock
 from jarvis.memory import Database, FeedItem
 from jarvis.pc import PCBridge
+from jarvis.spotify import Spotify
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +48,7 @@ class Hub:
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._undelivered: _Pending | None = None
         self.pc = PCBridge()  # sir's PC, when the JARVIS app there is connected
+        self.spotify: Spotify | None = None  # for Spotify's login callback
 
     # --- live updates -----------------------------------------------------------------------
 

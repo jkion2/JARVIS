@@ -24,7 +24,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict
 
 from jarvis.clock import Clock
-from jarvis.llm import ToolSpec
+from jarvis.llm import LLMProvider, ToolSpec
 
 if TYPE_CHECKING:
     from jarvis.alerts import AlertManager
@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from jarvis.memory import Database
     from jarvis.monitoring import Monitor
     from jarvis.pc import PCBridge
+    from jarvis.spotify import Spotify
 
 
 @dataclass(frozen=True)
@@ -46,8 +47,10 @@ class SkillContext:
     alerts: "AlertManager | None" = None
     monitor: "Monitor | None" = None
     pc: "PCBridge | None" = None  # sir's PC (projects, screen, actions)
+    spotify: "Spotify | None" = None  # None until SPOTIFY_CLIENT_ID and HUB_PUBLIC_URL are set
     # Ask the vision model about a picture: (question, image bytes) -> answer.
     vision: Callable[[str, bytes], Awaitable[str]] | None = None
+    llm: LLMProvider | None = None  # for skills that think in steps (operate_pc)
 
 
 # What sir said in the turn being answered: lets a skill check for a real "yes" from sir

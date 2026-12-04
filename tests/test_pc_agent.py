@@ -1,5 +1,6 @@
 """The PC agent's file rules (run anywhere: no Windows APIs involved)."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -53,3 +54,19 @@ def test_unknown_ops_and_projects_are_refused(documents: Path) -> None:
 def test_listing_hides_the_noise(documents: Path) -> None:
     out = agent.handle("list_dir", {"name": "kalshi-bot", "path": ".", **SCOPE})
     assert out["result"] == ["secrets/", ".env", "bot.py"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows UI Automation")
+def test_ui_refuses_terminals_and_editors(monkeypatch: pytest.MonkeyPatch) -> None:
+    from jarvis.pc import ui
+
+    class Win:
+        Name = "Windows PowerShell"
+        ClassName = "ConsoleWindowClass"
+        ProcessId = 0
+
+    monkeypatch.setattr(ui, "_exe", lambda _win: "powershell.exe")
+    with pytest.raises(ui.UIError, match="off limits"):
+        ui._check_allowed(Win())
+    assert {"code.exe", "windowsterminal.exe", "cmd.exe", "1password.exe"} <= ui.BLOCKED_APPS
+    assert ui._escape("{x}") == "{{}x{}}"

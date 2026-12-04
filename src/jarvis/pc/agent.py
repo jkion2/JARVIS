@@ -547,17 +547,25 @@ OPS: dict[str, Callable[..., Any]] = {
 }
 
 
+def _ui_ops() -> dict[str, Callable[..., Any]]:
+    from jarvis.pc import ui
+
+    return ui.OPS
+
+
 def handle(op: str, params: dict[str, Any]) -> dict[str, Any]:
-    fn = OPS.get(op)
+    fn = OPS.get(op) or (_ui_ops().get(op) if op.startswith("ui_") and os.name == "nt" else None)
     if fn is None:
         return {"ok": False, "error": f"Unknown operation {op!r}."}
     try:
         return {"ok": True, "result": fn(**params)}
     except AgentError as exc:
         return {"ok": False, "error": str(exc)}
-    except TypeError as exc:
-        return {"ok": False, "error": f"Bad request for {op}: {exc}"}
     except Exception as exc:
+        if type(exc).__name__ == "UIError":  # jarvis.pc.ui (imported only on Windows)
+            return {"ok": False, "error": str(exc)}
+        if isinstance(exc, TypeError):
+            return {"ok": False, "error": f"Bad request for {op}: {exc}"}
         log.exception("PC op %s failed", op)
         return {"ok": False, "error": f"{op} failed on the PC: {type(exc).__name__}"}
 

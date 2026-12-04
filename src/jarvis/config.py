@@ -110,6 +110,13 @@ class Settings(BaseSettings):
     # code my other projects use to post events (it can only post, nothing else).
     pc_mac: str | None = None
     hub_events_token: SecretStr | None = None
+    # The hub's own address on the tailnet (https://<laptop>.<tailnet>.ts.net:8443), for links
+    # that come back to it, like Spotify's login.
+    hub_public_url: str | None = None
+
+    # --- Spotify (Premium; see jarvis/spotify/__init__.py for the one-time setup) ---
+    spotify_client_id: str | None = None
+    spotify_token_file: Path = Path("secrets/spotify_token.json")
 
     # --- Storage / logging ---
     db_path: Path = Path("data/jarvis.db")

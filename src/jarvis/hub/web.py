@@ -8,6 +8,7 @@
     POST /hub/api/desk/{id}/done   tick off a desk-list item
     POST /hub/api/wake-pc          send the PC a Wake-on-LAN packet (JARVIS's own wake: no greeting)
     GET  /hub/api/pc               WebSocket: the PC agent dials in here (see jarvis.pc)
+    GET  /hub/spotify/callback     where Spotify's login returns (checked by its one-time state)
     POST /api/events               {"source", "title", "body"?, "level"?: "info|alert"}
                                    for my other projects; accepts the owner code or the
                                    separate, post-only events code
@@ -17,6 +18,7 @@ Everything under /api needs `Authorization: Bearer <code>`; the static page does
 
 import asyncio
 import hmac
+import html
 import json
 import logging
 from collections.abc import Callable
@@ -30,6 +32,7 @@ from jarvis.brain import Brain
 from jarvis.hub import PRESENCE_EVENTS, Hub
 from jarvis.hub.wol import send_magic_packet
 from jarvis.llm import LLMUnavailableError
+from jarvis.spotify import SpotifyError
 
 log = logging.getLogger(__name__)
 
@@ -87,7 +90,31 @@ class HubWeb:
         r.add_post("/hub/api/desk/{id}/done", self._guard(self._desk_done))
         r.add_post("/hub/api/wake-pc", self._guard(self._wake_pc))
         r.add_get("/hub/api/pc", self._guard(self._pc_agent))
+        r.add_get("/hub/spotify/callback", self._spotify_callback)
         r.add_post("/api/events", self._events)
+
+    async def _spotify_callback(self, request: web.Request) -> web.Response:
+        """No access code here (it's a browser redirect from Spotify): the login's random,
+        single-use, 10-minute state is what proves JARVIS started it."""
+        spotify = self.hub.spotify
+        q = request.query
+        if spotify is None:
+            message = "Spotify isn't set up in JARVIS."
+        elif q.get("error"):
+            message = "Spotify login was cancelled."
+        else:
+            try:
+                await spotify.finish_login(q.get("code", ""), q.get("state", ""))
+                message = "Spotify is connected. You can close this tab, sir."
+            except SpotifyError as exc:
+                message = str(exc)
+        page = (
+            "<!doctype html><meta charset=utf-8><title>JARVIS</title>"
+            "<body style='background:#05080c;color:#d6e6f2;font:18px Segoe UI,sans-serif;"
+            "display:grid;place-items:center;height:90vh'>"
+            f"<p>{html.escape(message)}</p></body>"
+        )
+        return web.Response(text=page, content_type="text/html")
 
     async def _pc_agent(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=30, max_msg_size=16 * 2**20)  # screenshots

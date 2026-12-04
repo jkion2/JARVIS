@@ -27,6 +27,7 @@ from jarvis.monitoring import Monitor
 from jarvis.monitoring.setup import build_checks
 from jarvis.scheduler import ReminderScheduler, periodic
 from jarvis.skills import SkillContext, SkillRegistry
+from jarvis.spotify import Spotify
 
 if TYPE_CHECKING:
     from jarvis.voice.server import VoiceServer
@@ -72,6 +73,18 @@ async def run(settings: Settings) -> None:
                 log.info("Google not connected (run: uv run python -m jarvis.google.login)")
 
             hub = Hub(db, clock)
+            spotify = None
+            if settings.spotify_client_id and settings.hub_public_url:
+                spotify = Spotify(
+                    http,
+                    settings.spotify_client_id,
+                    settings.hub_public_url.rstrip("/") + "/hub/spotify/callback",
+                    settings.spotify_token_file,
+                )
+                hub.spotify = spotify
+                log.info(
+                    "Spotify %s", "connected" if spotify.connected else "set up, not logged in"
+                )
 
             # Alerts, reminders and the briefing go to the hub's feed (the main interface)
             # and, as a backup, a Discord DM. The bot needs the brain (and so the skills,
@@ -109,7 +122,9 @@ async def run(settings: Settings) -> None:
                 alerts=alerts,
                 monitor=monitor,
                 pc=hub.pc,
+                spotify=spotify,
                 vision=vision,
+                llm=llm,
             )
             brain = Brain(
                 llm,
