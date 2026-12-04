@@ -118,6 +118,7 @@ class App:
         self.webview = webview
         self.origin = "{0.scheme}://{0.netloc}".format(urlsplit(url))
         self.quitting = False
+        self.agent = (url, token)
         state = self._load_state()
         self.window = webview.create_window(
             "JARVIS",
@@ -236,6 +237,10 @@ class App:
 
     def run(self) -> None:
         self.allow_hub_permissions()
+        if self.agent:  # sir's projects, the screen and actions, for the brain on the laptop
+            from jarvis.pc import agent
+
+            agent.start_in_background(*self.agent)
         threading.Thread(target=self.tray.run, daemon=True, name="tray").start()
         self.webview.start(private_mode=False, storage_path=str(CONFIG_DIR / "webview"))
 

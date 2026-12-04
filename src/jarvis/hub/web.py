@@ -7,6 +7,7 @@
     POST /hub/api/presence         {"event": "resume|logon|unlock"} from the PC's scheduled tasks
     POST /hub/api/desk/{id}/done   tick off a desk-list item
     POST /hub/api/wake-pc          send the PC a Wake-on-LAN packet (JARVIS's own wake: no greeting)
+    GET  /hub/api/pc               WebSocket: the PC agent dials in here (see jarvis.pc)
     POST /api/events               {"source", "title", "body"?, "level"?: "info|alert"}
                                    for my other projects; accepts the owner code or the
                                    separate, post-only events code
@@ -77,7 +78,14 @@ class HubWeb:
         r.add_post("/hub/api/presence", self._guard(self._presence))
         r.add_post("/hub/api/desk/{id}/done", self._guard(self._desk_done))
         r.add_post("/hub/api/wake-pc", self._guard(self._wake_pc))
+        r.add_get("/hub/api/pc", self._guard(self._pc_agent))
         r.add_post("/api/events", self._events)
+
+    async def _pc_agent(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=30, max_msg_size=16 * 2**20)  # screenshots
+        await ws.prepare(request)
+        await self.hub.pc.serve(ws)
+        return ws
 
     @staticmethod
     async def _to_hub(request: web.Request) -> web.Response:

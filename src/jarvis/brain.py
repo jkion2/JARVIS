@@ -13,11 +13,13 @@ working memory for one turn and would mostly waste context on later turns.
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 
 from jarvis.clock import Clock
 from jarvis.llm import ChatMessage, LLMProvider
 from jarvis.memory import Database
 from jarvis.skills import SkillRegistry
+from jarvis.skills.base import current_user_text
 
 log = logging.getLogger(__name__)
 
@@ -30,6 +32,11 @@ like a trusted butler: helpful, never gushing.
 - Be concise and direct; short answers read best. Use Markdown sparingly.
 - Things to do "at my desk" or "next time I'm on my PC" go on the desk list, not reminders.
 - When a tool can answer the question or perform the action, use it rather than guessing.
+- You can see sir's PC: their projects, what's running, and their screen. When sir says \
+"this", "here" or asks about something in front of them, look at the screen without \
+asking. Messages may include [In: app - window title], the window they're in.
+- Doing things on the PC (opening, running, stopping) always needs sir's yes first: \
+propose it with pc_action, ask, and only call confirm_pc_action after they agree.
 - If a tool returns an error, fix the arguments and try again, or explain the problem.
 - If you don't know something and no tool can find it, say so plainly.
 - Each user message starts with the current local time and the dates of the next 7 days \
@@ -55,7 +62,9 @@ class Brain:
         home: str,
         history_messages: int,
         max_tool_rounds: int,
+        context: Callable[[], Awaitable[str | None]] | None = None,
     ) -> None:
+        self.context = context  # extra per-turn context, e.g. sir's window
         self.llm = llm
         self.db = db
         self.skills = skills
@@ -83,8 +92,16 @@ class Brain:
             return await self._respond(user_id, text, spoken)
 
     async def _respond(self, user_id: int, text: str, spoken: bool) -> str:
+        current_user_text.set(text)
         history = await self.db.recent_messages(user_id, self.history_messages)
         prefix = f"[{self.clock.llm_time_context()}]"
+        if self.context:  # e.g. which window sir is in: a line of text, no picture
+            try:
+                extra = await asyncio.wait_for(self.context(), 1.5)
+            except Exception:
+                extra = None
+            if extra:
+                prefix += f" [{extra}]"
         if spoken:
             prefix += f" {VOICE_HINT}"
         messages: list[ChatMessage] = [

@@ -53,6 +53,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC"]
 [dependency-groups]
 desktop = [
     "pillow>=11 ; sys_platform == 'win32'",
+    "psutil>=7 ; sys_platform == 'win32'",
     "pystray>=0.19 ; sys_platform == 'win32'",
     "pywebview>=6 ; sys_platform == 'win32'",
 ]

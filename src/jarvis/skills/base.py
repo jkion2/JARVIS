@@ -15,6 +15,8 @@ back to the model so it can correct itself instead of the skill crashing.
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -30,6 +32,7 @@ if TYPE_CHECKING:
     from jarvis.google import GoogleClient
     from jarvis.memory import Database
     from jarvis.monitoring import Monitor
+    from jarvis.pc import PCBridge
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,14 @@ class SkillContext:
     google: "GoogleClient | None" = None  # None until the owner has logged in to Google
     alerts: "AlertManager | None" = None
     monitor: "Monitor | None" = None
+    pc: "PCBridge | None" = None  # sir's PC (projects, screen, actions)
+    # Ask the vision model about a picture: (question, image bytes) -> answer.
+    vision: Callable[[str, bytes], Awaitable[str]] | None = None
+
+
+# What sir said in the turn being answered: lets a skill check for a real "yes" from sir
+# rather than trusting the model's word for it (see skills/builtin/pc.py).
+current_user_text: ContextVar[str] = ContextVar("current_user_text", default="")
 
 
 class NoParams(BaseModel):

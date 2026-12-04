@@ -11,4 +11,7 @@ Python itself is already trusted on this PC.)
 Closing the window hides it to the tray, so JARVIS keeps listening; "Quit" in the tray menu
 exits. The hub's address and access code come from %USERPROFILE%\\.jarvis (written by
 deploy/windows/install-presence.ps1). Only the hub's own address gets the microphone.
+
+It also runs the PC agent (jarvis.pc.agent): it dials out to the hub so JARVIS can see sir's
+projects, what's running and, while sir talks to it, the screen; actions need sir's yes.
 """

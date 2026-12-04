@@ -20,7 +20,7 @@ from jarvis.config import Settings
 from jarvis.google import GoogleAuth, GoogleClient
 from jarvis.hub import Hub
 from jarvis.hub.web import HubWebConfig
-from jarvis.llm import LLMUnavailableError
+from jarvis.llm import ChatMessage, LLMUnavailableError
 from jarvis.llm.ollama_provider import OllamaProvider
 from jarvis.memory import Database
 from jarvis.monitoring import Monitor
@@ -93,6 +93,19 @@ async def run(settings: Settings) -> None:
             monitor = Monitor(
                 build_checks(settings, http), alerts, clock, settings.monitor_fail_threshold
             )
+
+            async def vision(question: str, image: bytes) -> str:
+                """One look at a picture with the same local model (it can see)."""
+                msg = ChatMessage(role="user", content=question, images=(image,))
+                return (await llm.chat([msg], [])).message.content.strip()
+
+            async def pc_context() -> str | None:
+                """Which window sir is in, for each turn (a line of text, no picture)."""
+                if not hub.pc.connected:
+                    return None
+                window = await hub.pc.call("context", wait=1)
+                return f"In: {window['app']} - {window['title']}"[:200]
+
             ctx = SkillContext(
                 owner_id=settings.allowed_user_id,
                 db=db,
@@ -102,6 +115,8 @@ async def run(settings: Settings) -> None:
                 google=google,
                 alerts=alerts,
                 monitor=monitor,
+                pc=hub.pc,
+                vision=vision,
             )
             brain = Brain(
                 llm,
@@ -111,6 +126,7 @@ async def run(settings: Settings) -> None:
                 home=settings.home_name,
                 history_messages=settings.history_messages,
                 max_tool_rounds=settings.max_tool_rounds,
+                context=pc_context,
             )
             briefing = (
                 BriefingScheduler(

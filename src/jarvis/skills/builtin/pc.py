@@ -1,0 +1,316 @@
+"""Sir's PC: projects, what's running, the screen, and actions that need a yes.
+
+The work happens on the PC (jarvis.pc.agent, inside the JARVIS app), reached through the
+hub's PC link. Projects are the git repos in Documents, minus the ones sir excluded, plus
+any sir asked to track.
+
+Actions are two-step, enforced here and not left to the model: pc_action only proposes;
+confirm_pc_action runs it, and only if sir's *next* message is a plain yes.
+"""
+
+import base64
+import json
+import re
+import time
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, model_validator
+
+from jarvis.pc import PCBridge, PCError, PCUnavailableError
+from jarvis.skills import NoParams, Skill, SkillContext
+from jarvis.skills.base import current_user_text
+
+EXCLUDE_KEY = "pc_projects_exclude"
+INCLUDE_KEY = "pc_projects_include"
+DEFAULT_EXCLUDE = ["PC-Diagnostic", "PythonAssignment"]
+PROPOSAL_SECONDS = 300
+YES = re.compile(
+    r"\b(yes|yeah|yep|yup|sure|do it|go ahead|go for it|confirm(ed)?|please do|ok(ay)?|"
+    r"affirmative|absolutely|sounds good|make it so)\b",
+    re.IGNORECASE,
+)
+NO = re.compile(r"\b(no|nope|don'?t|do not|cancel|never ?mind|wait|hold on|not yet)\b", re.I)
+
+# The one action awaiting sir's yes (JARVIS has one owner, so one slot is enough).
+_pending: dict[str, Any] = {}
+
+
+def _compact(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+class PCSkill(Skill):
+    @classmethod
+    def is_enabled(cls, ctx: SkillContext) -> bool:
+        return ctx.pc is not None
+
+    @property
+    def pc(self) -> PCBridge:
+        assert self.ctx.pc is not None
+        return self.ctx.pc
+
+    async def scope(self) -> dict[str, list[str]]:
+        exclude = await self.ctx.db.kv_get(EXCLUDE_KEY)
+        include = await self.ctx.db.kv_get(INCLUDE_KEY)
+        return {
+            "exclude": json.loads(exclude) if exclude else list(DEFAULT_EXCLUDE),
+            "include": json.loads(include) if include else [],
+        }
+
+    async def ask(self, op: str, *, projects: bool = False, wait: float = 20, **params: Any):
+        """Call the PC; returns (result, None) or (None, an explanation for the model)."""
+        if projects:
+            params.update(await self.scope())
+        try:
+            return await self.pc.call(op, wait=wait, **params), None
+        except PCUnavailableError as exc:
+            return None, f"{exc} Tell sir you can't reach the PC right now."
+        except PCError as exc:
+            return None, f"The PC said: {exc}"
+
+
+class ListProjects(PCSkill):
+    name = "list_projects"
+    description = (
+        "Sir's projects on the PC (git repos): branch, uncommitted changes, last commit, and "
+        "whether each is running now with its CPU/RAM use. For 'what am I working on', "
+        "'how are my projects', 'is kalshi-bot running'."
+    )
+    Params = NoParams
+
+    async def run(self, params: NoParams) -> str:
+        result, error = await self.ask("projects", projects=True)
+        return error or _compact(result)
+
+
+class ProjectParams(BaseModel):
+    project: str = Field(min_length=1, description="Project name, e.g. 'kalshi-bot'.")
+
+
+class ProjectDetails(PCSkill):
+    name = "project_details"
+    description = (
+        "One project in depth: git status, recent commits, top-level files, the start of its "
+        "README, and its running processes."
+    )
+    Params = ProjectParams
+
+    async def run(self, params: ProjectParams) -> str:
+        result, error = await self.ask("project", projects=True, name=params.project)
+        return error or _compact(result)
+
+
+class ListFilesParams(ProjectParams):
+    path: str = Field(".", description="Folder inside the project, relative; '.' is the top.")
+
+
+class ListProjectFiles(PCSkill):
+    name = "list_project_files"
+    description = "List the files and folders in a folder of one of sir's projects."
+    Params = ListFilesParams
+
+    async def run(self, params: ListFilesParams) -> str:
+        result, error = await self.ask(
+            "list_dir", projects=True, name=params.project, path=params.path
+        )
+        return error or _compact(result)
+
+
+class ReadFileParams(ProjectParams):
+    path: str = Field(min_length=1, description="File path inside the project, e.g. 'bot.py'.")
+
+
+class ReadProjectFile(PCSkill):
+    name = "read_project_file"
+    description = (
+        "Read a text file (code, logs, config) from one of sir's projects. Secrets such as "
+        ".env files and keys are refused."
+    )
+    Params = ReadFileParams
+
+    async def run(self, params: ReadFileParams) -> str:
+        result, error = await self.ask(
+            "read_file", projects=True, name=params.project, path=params.path
+        )
+        if error:
+            return error
+        note = " (truncated)" if result["truncated"] else ""
+        return f"{result['path']}{note}:\n{result['text']}"
+
+
+class WhatsRunning(PCSkill):
+    name = "whats_running"
+    description = "What's using the PC right now: CPU, RAM and GPU totals and the busiest programs."
+    Params = NoParams
+
+    async def run(self, params: NoParams) -> str:
+        result, error = await self.ask("running")
+        return error or _compact(result)
+
+
+class LookParams(BaseModel):
+    question: str = Field(
+        min_length=1,
+        description="What to find out from the screen, e.g. 'What error is shown?' or "
+        "'Describe what sir is looking at.'",
+    )
+
+
+class LookAtScreen(PCSkill):
+    name = "look_at_screen"
+    description = (
+        "Look at the window sir is using on the PC (a screenshot, read by the vision model, "
+        "then discarded). Use without asking whenever sir refers to 'this', 'here', 'my "
+        "screen', an error in front of them, or anything they're looking at."
+    )
+    Params = LookParams
+
+    @classmethod
+    def is_enabled(cls, ctx: SkillContext) -> bool:
+        return ctx.pc is not None and ctx.vision is not None
+
+    async def run(self, params: LookParams) -> str:
+        shot, error = await self.ask("screenshot", wait=15)
+        if error:
+            return error
+        assert self.ctx.vision is not None
+        image = base64.b64decode(shot["jpeg_b64"])
+        prompt = (
+            f"This is a screenshot of {shot['app']} ({shot['title']}) on sir's PC. "
+            f"{params.question} Be specific: quote error messages, file names and numbers."
+        )
+        seen = await self.ctx.vision(prompt, image)
+        return f"Window: {shot['app']} - {shot['title']}\nWhat's on screen: {seen}"
+
+
+class TrackParams(BaseModel):
+    project: str = Field(
+        min_length=1,
+        description="A folder name in Documents (e.g. 'PC-Diagnostic') or a full path.",
+    )
+
+
+class TrackProject(PCSkill):
+    name = "track_project"
+    description = "Start keeping an eye on a project folder sir names ('track kalshi-bot')."
+    Params = TrackParams
+
+    async def run(self, params: TrackParams) -> str:
+        scope = await self.scope()
+        name = params.project.strip()
+        leaf = re.split(r"[\\/]", name.rstrip("\\/"))[-1].lower()
+        scope["exclude"] = [e for e in scope["exclude"] if e.lower() != leaf]
+        if not any(i.lower() == name.lower() for i in scope["include"]):
+            scope["include"].append(name)
+        await self.ctx.db.kv_set(EXCLUDE_KEY, json.dumps(scope["exclude"]))
+        await self.ctx.db.kv_set(INCLUDE_KEY, json.dumps(scope["include"]))
+        result, error = await self.ask("projects", projects=True)
+        if error:
+            return f"Saved; I'll track {name} (couldn't check it now: {error})"
+        names = [p["name"] for p in result]
+        if not any(n.lower() == leaf for n in names):
+            return f"Saved, but I can't find a folder {name!r} on the PC. Projects: {names}"
+        return f"Now tracking {name}. Projects: {names}"
+
+
+class UntrackProject(PCSkill):
+    name = "untrack_project"
+    description = "Stop keeping an eye on one of sir's projects."
+    Params = TrackParams
+
+    async def run(self, params: TrackParams) -> str:
+        scope = await self.scope()
+        name = params.project.strip()
+        scope["include"] = [i for i in scope["include"] if i.lower() != name.lower()]
+        if not any(e.lower() == name.lower() for e in scope["exclude"]):
+            scope["exclude"].append(name)
+        await self.ctx.db.kv_set(EXCLUDE_KEY, json.dumps(scope["exclude"]))
+        await self.ctx.db.kv_set(INCLUDE_KEY, json.dumps(scope["include"]))
+        return f"No longer tracking {name}."
+
+
+# --- actions: propose, then run only after sir's yes -----------------------------------------
+
+Action = Literal["open_vscode", "open_folder", "run", "stop"]
+
+
+class ActionParams(BaseModel):
+    action: Action = Field(
+        description="open_vscode: open a project in VS Code. open_folder: open it in File "
+        "Explorer. run: run a command in the project folder (a new console window). "
+        "stop: stop a process by pid (get pids from list_projects or whats_running)."
+    )
+    project: str | None = Field(None, description="Project name (not for stop).")
+    command: str | None = Field(None, description="For run: the command, e.g. 'python bot.py'.")
+    pid: int | None = Field(None, description="For stop: the process id.")
+
+    @model_validator(mode="after")
+    def _needs(self) -> "ActionParams":
+        if self.action == "stop" and self.pid is None:
+            raise ValueError("stop needs pid")
+        if self.action != "stop" and not self.project:
+            raise ValueError(f"{self.action} needs project")
+        if self.action == "run" and not (self.command or "").strip():
+            raise ValueError("run needs command")
+        return self
+
+
+class PCAction(PCSkill):
+    name = "pc_action"
+    description = (
+        "PROPOSE doing something on sir's PC: open a project in VS Code or Explorer, run a "
+        "command in a project, or stop a process. This does NOT do it: it returns what to "
+        "ask sir. Ask, and call confirm_pc_action only after sir says yes."
+    )
+    Params = ActionParams
+
+    async def run(self, params: ActionParams) -> str:
+        if params.action == "stop":
+            running, error = await self.ask("running")
+            if error:
+                return error
+            procs = {p["pid"]: p for p in running["top_cpu"] + running["top_ram"]}
+            label = procs.get(params.pid, {}).get("name", "process")
+            what = f"stop {label} (pid {params.pid})"
+            op, args = "stop", {"pid": params.pid}
+        else:
+            op = params.action
+            args = {"name": params.project}
+            if op == "run":
+                args["command"] = params.command
+                what = f"run `{params.command}` in {params.project}, in a new console window"
+            elif op == "open_vscode":
+                what = f"open {params.project} in VS Code"
+            else:
+                what = f"open the {params.project} folder"
+        _pending.clear()
+        _pending.update(
+            op=op, args=args, what=what, asked_in=current_user_text.get(), at=time.monotonic()
+        )
+        return (
+            f"Not done yet. Ask sir: shall I {what}? Wait for their answer; call "
+            "confirm_pc_action only if they say yes."
+        )
+
+
+class ConfirmPCAction(PCSkill):
+    name = "confirm_pc_action"
+    description = (
+        "Carry out the PC action proposed by pc_action, after sir has said yes to it in "
+        "their latest message."
+    )
+    Params = NoParams
+
+    async def run(self, params: NoParams) -> str:
+        if not _pending or time.monotonic() - _pending["at"] > PROPOSAL_SECONDS:
+            _pending.clear()
+            return "Nothing is waiting for a yes. Propose the action again with pc_action."
+        said = current_user_text.get()
+        if said == _pending["asked_in"]:
+            return f"Sir hasn't answered yet. Ask: shall I {_pending['what']}?"
+        if NO.search(said) or not YES.search(said):
+            return f"Sir didn't say yes, so I haven't done it ({_pending['what']})."
+        op, args, what = _pending["op"], dict(_pending["args"]), _pending["what"]
+        _pending.clear()
+        result, error = await self.ask(op, projects=op != "stop", **args)
+        return error or f"Done ({what}): {result}"

@@ -81,6 +81,8 @@ def _to_ollama_message(m: ChatMessage) -> dict[str, Any]:
         ]
     if m.tool_name:
         out["tool_name"] = m.tool_name
+    if m.images:
+        out["images"] = list(m.images)
     return out
 
 

@@ -37,6 +37,8 @@ class ChatMessage:
     tool_calls: tuple[ToolCall, ...] = ()
     # Set on role="tool" messages: which tool produced this result.
     tool_name: str | None = None
+    # Pictures for a vision model (JPEG/PNG bytes), e.g. a screenshot of sir's screen.
+    images: tuple[bytes, ...] = ()
 
 
 @dataclass(frozen=True)
