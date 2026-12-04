@@ -10,6 +10,8 @@ every request needs the shared access code.
     POST /respond  {"text": "...", "spoken": true}  ->  {"reply": "..."}
                    503 if the LLM is unreachable, 401 without the right token
     POST /warmup   load the LLM into GPU memory now (a call just started)  ->  202
+
+With a Hub, the hub app and its API are served here too (see jarvis/hub/web.py).
 """
 
 import asyncio
@@ -19,6 +21,8 @@ import logging
 from aiohttp import web
 
 from jarvis.brain import Brain
+from jarvis.hub import Hub
+from jarvis.hub.web import HubWeb, HubWebConfig
 from jarvis.llm import LLMUnavailableError
 
 log = logging.getLogger(__name__)
@@ -26,7 +30,14 @@ log = logging.getLogger(__name__)
 
 class BrainAPI:
     def __init__(
-        self, brain: Brain, owner_id: int, token: str, host: str = "127.0.0.1", port: int = 8766
+        self,
+        brain: Brain,
+        owner_id: int,
+        token: str,
+        host: str = "127.0.0.1",
+        port: int = 8766,
+        hub: Hub | None = None,
+        hub_config: HubWebConfig | None = None,
     ) -> None:
         if not token:
             raise ValueError("An access token is required")
@@ -37,11 +48,17 @@ class BrainAPI:
         self.port = port
         self._runner: web.AppRunner | None = None
         self._background: set[asyncio.Task[object]] = set()  # keep references until done
+        self.hub = hub
+        self.hub_config = hub_config or HubWebConfig()
 
     def app(self) -> web.Application:
         app = web.Application(client_max_size=64 * 1024)
         app.router.add_post("/respond", self._respond)
         app.router.add_post("/warmup", self._warmup)
+        if self.hub:
+            HubWeb(
+                self.hub, self.brain, self.owner_id, self._authorized, self.hub_config
+            ).add_routes(app)
         return app
 
     async def start(self) -> None:

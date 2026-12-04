@@ -1,14 +1,21 @@
 """The voice web app: serves the phone page and runs calls over a WebSocket.
 
 Protocol (one WebSocket per call):
-  client → server  text   {"type": "hello", "token": "..."}       must be first, within 10 s
+  client → server  text   {"type": "hello", "token": "...", "mode"?: "ambient"}  first, within 10 s
                    binary 16 kHz 16-bit mono PCM from the mic, continuously
                    text   {"type": "playback", "playing": bool}    is the phone speaking?
+                   text   {"type": "say", "text": "..."}            speak this (e.g. a greeting)
   server → client  text   {"type": "ready", "sample_rate": 24000}
                    text   {"type": "state", "state": "listening|hearing|thinking"}
-                   text   {"type": "transcript", "role": "user|assistant", "text": "..."}
+                   text   {"type": "transcript", "role": "user|assistant", "text": "...",
+                                                 "spoken_only"?: true}
+                   text   {"type": "engaged", "engaged": bool}      ambient mode only
                    text   {"type": "interrupt"}                    stop playing now (barge-in)
                    binary 24 kHz 16-bit mono PCM, streamed in chunks of ~0.7 s
+
+Modes: a phone call answers everything you say. "ambient" (the hub on the PC, listening all
+day) answers only when addressed by name ("JARVIS, ..."), then stays engaged for a minute so
+the conversation flows; "that's all" / "thanks, JARVIS" ends it early.
 
 Security: binds to localhost and is reached only through `tailscale serve` (HTTPS, your
 devices only), plus an access code checked in constant time.
@@ -18,6 +25,7 @@ import asyncio
 import hmac
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
@@ -35,6 +43,15 @@ STATIC_DIR = Path(__file__).parent / "static"
 UNAUTHORIZED = 4401  # WebSocket close code the page treats as "wrong access code"
 
 Respond = Callable[[str], Awaitable[str]]
+
+# Whisper spells the name a few ways; this also catches "Jervis" and "Jarvus".
+WAKE_WORD = re.compile(r"\bj[ae]rv[iu]s\b", re.IGNORECASE)
+DISMISS = re.compile(
+    r"\b(that'?s all|that will be all|that'?ll be all|thanks?,? jarvis|thank you,? jarvis|"
+    r"never ?mind|stop listening)\b",
+    re.IGNORECASE,
+)
+ENGAGE_SECONDS = 60.0
 
 
 class SpeechToText(Protocol):
@@ -59,6 +76,9 @@ class VoiceSession:
         tts: TextToSpeech,
         respond: Respond,
         endpointer: Endpointer | None = None,
+        *,
+        ambient: bool = False,
+        engage_seconds: float = ENGAGE_SECONDS,
     ) -> None:
         self.ws = ws
         self.stt = stt
@@ -68,6 +88,10 @@ class VoiceSession:
         self._pending = b""
         self._turn: asyncio.Task[None] | None = None
         self._send_lock = asyncio.Lock()
+        self.ambient = ambient
+        self.engage_seconds = engage_seconds
+        self._engaged_until = 0.0
+        self._expiry: asyncio.Task[None] | None = None
 
     async def run(self) -> None:
         try:
@@ -77,12 +101,40 @@ class VoiceSession:
                 elif msg.type == WSMsgType.TEXT:
                     self._on_control(json.loads(msg.data))
         finally:
-            if self._turn:
-                self._turn.cancel()
+            for task in (self._turn, self._expiry):
+                if task:
+                    task.cancel()
 
     def _on_control(self, msg: dict[str, Any]) -> None:
         if msg.get("type") == "playback":
             self.vad.assistant_speaking = bool(msg.get("playing"))
+        elif msg.get("type") == "say" and str(msg.get("text", "")).strip():
+            prev = self._turn
+            self._turn = asyncio.create_task(self._say(str(msg["text"]).strip(), prev))
+
+    # --- ambient mode: answer only when addressed, then stay engaged for a while --------------
+
+    @property
+    def engaged(self) -> bool:
+        return not self.ambient or time.monotonic() < self._engaged_until
+
+    async def _engage(self) -> None:
+        was = self.engaged
+        self._engaged_until = time.monotonic() + self.engage_seconds
+        if not was:
+            await self._send({"type": "engaged", "engaged": True})
+        if self._expiry:
+            self._expiry.cancel()
+        self._expiry = asyncio.create_task(self._expire())
+
+    async def _expire(self) -> None:
+        await asyncio.sleep(self.engage_seconds)
+        await self._disengage()
+
+    async def _disengage(self) -> None:
+        if self._engaged_until:
+            self._engaged_until = 0.0
+            await self._send({"type": "engaged", "engaged": False})
 
     async def _on_audio(self, data: bytes) -> None:
         self._pending += data
@@ -92,10 +144,12 @@ class VoiceSession:
             if event is None:
                 continue
             if event.kind == "start":
-                await self._interrupt()
-                await self._send({"type": "state", "state": "hearing"})
+                if self.engaged:  # in ambient mode, room chatter mustn't cut JARVIS off
+                    await self._interrupt()
+                    await self._send({"type": "state", "state": "hearing"})
             else:
-                self._turn = asyncio.create_task(self._take_turn(event.audio))
+                prev = self._turn
+                self._turn = asyncio.create_task(self._take_turn(event.audio, prev))
 
     async def _interrupt(self) -> None:
         """The user started talking: stop whatever JARVIS was saying."""
@@ -103,16 +157,27 @@ class VoiceSession:
             self._turn.cancel()
             await self._send({"type": "interrupt"})
 
-    async def _take_turn(self, audio: bytes) -> None:
+    async def _take_turn(self, audio: bytes, prev: "asyncio.Task[None] | None" = None) -> None:
         try:
-            await self._send({"type": "state", "state": "thinking"})
+            engaged = self.engaged
+            if engaged:
+                await self._send({"type": "state", "state": "thinking"})
             t0 = time.perf_counter()
             text = await self.stt.transcribe(audio)
             t_stt = time.perf_counter() - t0
             if not text:
-                await self._send({"type": "state", "state": "listening"})
+                if engaged:
+                    await self._send({"type": "state", "state": "listening"})
                 return
+            if not engaged and not WAKE_WORD.search(text):
+                log.debug("Not addressed: %s", text)
+                return
+            if prev and not prev.done():  # addressed while JARVIS was still talking
+                prev.cancel()
+                await self._send({"type": "interrupt"})
             log.info("Heard: %s", text)
+            if not engaged:
+                await self._send({"type": "state", "state": "thinking"})
             await self._send({"type": "transcript", "role": "user", "text": text})
             # Shielded: if the user interrupts while JARVIS is thinking, the answer is still
             # finished and saved to history (it may have set a reminder); only speech stops.
@@ -121,25 +186,53 @@ class VoiceSession:
             reply = await asyncio.shield(reply_task)
             t_llm = time.perf_counter() - t0 - t_stt
             await self._send({"type": "transcript", "role": "assistant", "text": reply})
-            first = True
-            for sentence in speech_chunks(speakable(reply)):
-                # aclosing: if the user interrupts, stop generating right away (frees the GPU).
-                async with aclosing(self.tts.stream(sentence)) as chunks:
-                    async for audio_out in chunks:
-                        if first:
-                            first = False
-                            log.info(
-                                "Voice timing: STT %.2fs, brain %.2fs, first sound %.2fs",
-                                t_stt, t_llm, time.perf_counter() - t0 - t_stt - t_llm,
-                            )  # fmt: skip
-                        async with self._send_lock:
-                            await self.ws.send_bytes(audio_out)
+            t_first = await self._speak(reply)
+            log.info(
+                "Voice timing: STT %.2fs, brain %.2fs, first sound %.2fs",
+                t_stt, t_llm, t_first,
+            )  # fmt: skip
+            if self.ambient:
+                if DISMISS.search(text):
+                    await self._disengage()
+                else:
+                    await self._engage()
             await self._send({"type": "state", "state": "listening"})
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("Voice turn failed")
             await self._send({"type": "state", "state": "listening"})
+
+    async def _say(self, text: str, prev: "asyncio.Task[None] | None") -> None:
+        """Speak without being asked (a greeting), then listen for a reply without the name."""
+        try:
+            if prev and not prev.done():
+                prev.cancel()
+                await self._send({"type": "interrupt"})
+            await self._send(
+                {"type": "transcript", "role": "assistant", "text": text, "spoken_only": True}
+            )
+            await self._speak(text)
+            if self.ambient:
+                await self._engage()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Speaking failed")
+
+    async def _speak(self, text: str) -> float:
+        """Stream the speech; returns seconds until the first audio was ready."""
+        t0 = time.perf_counter()
+        first: float | None = None
+        for sentence in speech_chunks(speakable(text)):
+            # aclosing: if the user interrupts, stop generating right away (frees the GPU).
+            async with aclosing(self.tts.stream(sentence)) as chunks:
+                async for audio_out in chunks:
+                    if first is None:
+                        first = time.perf_counter() - t0
+                    async with self._send_lock:
+                        await self.ws.send_bytes(audio_out)
+        return first or 0.0
 
     async def _send(self, msg: dict[str, Any]) -> None:
         if self.ws.closed:
@@ -163,6 +256,7 @@ class VoiceServer:
         host: str = "127.0.0.1",
         port: int = 8765,
         on_call_start: Callable[[], Awaitable[None]] | None = None,
+        engage_seconds: float = ENGAGE_SECONDS,
     ) -> None:
         if not token:
             raise ValueError("An access token is required")
@@ -174,6 +268,7 @@ class VoiceServer:
         self.port = port
         self._runner: web.AppRunner | None = None
         self.on_call_start = on_call_start
+        self.engage_seconds = engage_seconds
 
     def app(self) -> web.Application:
         app = web.Application()
@@ -202,6 +297,7 @@ class VoiceServer:
     async def _websocket(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1 << 20)
         await ws.prepare(request)
+        hello: dict[str, Any] = {}
         try:
             hello = await ws.receive_json(timeout=10)
             token = str(hello.get("token", "")).encode()
@@ -212,11 +308,15 @@ class VoiceServer:
             await asyncio.sleep(1)  # slows down guessing
             await ws.close(code=UNAUTHORIZED, message=b"unauthorized")
             return ws
-        log.info("Voice call started")
+        ambient = hello.get("mode") == "ambient"
+        log.info("Voice %s started", "hub (ambient)" if ambient else "call")
         if self.on_call_start:
             # e.g. load the LLM now, so it's ready by the time the first sentence is spoken
             asyncio.create_task(self.on_call_start())
         await ws.send_json({"type": "ready", "sample_rate": self.tts.sample_rate})
-        await VoiceSession(ws, self.stt, self.tts, self.respond).run()
+        await VoiceSession(
+            ws, self.stt, self.tts, self.respond,
+            ambient=ambient, engage_seconds=self.engage_seconds,
+        ).run()  # fmt: skip
         log.info("Voice call ended")
         return ws

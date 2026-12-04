@@ -221,3 +221,99 @@ def test_speech_chunks_keep_a_reply_together() -> None:
     chunks = speech_chunks(long)
     assert len(chunks) > 1 and all(len(c) <= 400 for c in chunks)
     assert " ".join(chunks) == long
+
+
+# --- ambient mode (the hub on the PC) ---
+
+
+class ScriptedSTT:
+    def __init__(self, lines: list[str]) -> None:
+        self.lines = lines
+
+    async def transcribe(self, pcm16: bytes) -> str:
+        return self.lines.pop(0)
+
+
+async def ambient_client(lines: list[str], respond, engage_seconds: float = 60):
+    server = VoiceServer(
+        ScriptedSTT(list(lines)), FakeTTS(), respond, token="s3cret", engage_seconds=engage_seconds
+    )
+    client = atu.TestClient(atu.TestServer(server.app()))
+    await client.start_server()
+    ws = await client.ws_connect("/ws")
+    await ws.send_json({"type": "hello", "token": "s3cret", "mode": "ambient"})
+    await ws.receive_json(timeout=5)
+    return client, ws
+
+
+async def utter(ws) -> None:
+    await ws.send_bytes(QUIET * 50 + LOUD * 25 + QUIET * 40)
+
+
+async def drain(ws, until) -> list[object]:
+    got: list[object] = []
+    while True:
+        msg = await ws.receive(timeout=2)
+        got.append(msg.json() if msg.type == WSMsgType.TEXT else msg.data)
+        if until(got[-1]):
+            return got
+
+
+def listening(m: object) -> bool:
+    return m == {"type": "state", "state": "listening"}
+
+
+async def test_ambient_answers_only_when_addressed_then_flows() -> None:
+    heard: list[str] = []
+
+    async def respond(text: str) -> str:
+        heard.append(text)
+        return "Certainly, sir."
+
+    lines = ["the tv is on", "JARVIS, what's on my desk list?", "and the weather?", "thanks jarvis"]
+    client, ws = await ambient_client(lines, respond)
+    try:
+        await utter(ws)  # not addressed: silently ignored
+        with pytest.raises(TimeoutError):
+            await ws.receive(timeout=0.5)
+        await utter(ws)  # addressed by name
+        got = await drain(ws, listening)
+        assert {"type": "engaged", "engaged": True} in got and b"Certainly, sir." in got
+        await utter(ws)  # follow-up without the name: still engaged
+        await drain(ws, listening)
+        await utter(ws)  # "thanks jarvis" ends the conversation
+        got = await drain(ws, listening)
+        assert {"type": "engaged", "engaged": False} in got
+        assert heard == lines[1:]
+    finally:
+        await client.close()
+
+
+async def test_ambient_engagement_times_out() -> None:
+    async def respond(text: str) -> str:
+        return "Yes, sir."
+
+    client, ws = await ambient_client(["jarvis?", "unaddressed"], respond, 0.3)
+    try:
+        await utter(ws)
+        await drain(ws, listening)
+        await drain(ws, lambda m: m == {"type": "engaged", "engaged": False})  # after 0.3 s
+        await utter(ws)  # no longer engaged and not addressed: ignored
+        with pytest.raises(TimeoutError):
+            await ws.receive(timeout=0.5)
+    finally:
+        await client.close()
+
+
+async def test_say_speaks_a_greeting_and_engages() -> None:
+    client, ws = await ambient_client([], None)
+    try:
+        await ws.send_json({"type": "say", "text": "Good evening, sir."})
+        got = await drain(ws, lambda m: m == {"type": "engaged", "engaged": True})
+        assert got[0] == {
+            "type": "transcript", "role": "assistant", "text": "Good evening, sir.",
+            "spoken_only": True,
+        }  # fmt: skip
+        assert b"Good evening, sir." in got
+    finally:
+        await client.close()

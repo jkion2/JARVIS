@@ -7,7 +7,7 @@ from datetime import time as Time
 from typing import TYPE_CHECKING
 
 import httpx
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from jarvis import __version__
 from jarvis.alerts import AlertManager
@@ -18,6 +18,8 @@ from jarvis.briefing import BriefingScheduler
 from jarvis.clock import Clock
 from jarvis.config import Settings
 from jarvis.google import GoogleAuth, GoogleClient
+from jarvis.hub import Hub
+from jarvis.hub.web import HubWebConfig
 from jarvis.llm import LLMUnavailableError
 from jarvis.llm.ollama_provider import OllamaProvider
 from jarvis.memory import Database
@@ -69,11 +71,23 @@ async def run(settings: Settings) -> None:
                 google = None
                 log.info("Google not connected (run: uv run python -m jarvis.google.login)")
 
-            # Alerts, reminders and the briefing need the bot to send DMs, but the bot needs
-            # the brain (and so the skills, alerts and monitor) to be built first. This
-            # function looks the bot up only when it's called, by which time it exists.
-            async def notify(user_id: int, text: str) -> None:
-                await bot.notify(user_id, text)
+            hub = Hub(db, clock)
+
+            # Alerts, reminders and the briefing go to the hub's feed (the main interface)
+            # and, as a backup, a Discord DM. The bot needs the brain (and so the skills,
+            # alerts and monitor) built first, so it's looked up only when a message is sent.
+            def notifier(level: str):
+                async def notify(user_id: int, text: str) -> None:
+                    title, _, body = text.strip().partition("\n")
+                    try:
+                        await hub.post("JARVIS", title, body.strip(), level)
+                    except Exception:
+                        log.exception("Couldn't post to the hub feed")
+                    await bot.notify(user_id, text)
+
+                return notify
+
+            notify = notifier("alert")  # alerts and reminders: worth telling sir about
 
             alerts = AlertManager(db, clock, notify, settings.allowed_user_id)
             monitor = Monitor(
@@ -99,7 +113,9 @@ async def run(settings: Settings) -> None:
                 max_tool_rounds=settings.max_tool_rounds,
             )
             briefing = (
-                BriefingScheduler(ctx, monitor, notify, Time.fromisoformat(settings.briefing_time))
+                BriefingScheduler(
+                    ctx, monitor, notifier("info"), Time.fromisoformat(settings.briefing_time)
+                )
                 if settings.briefing_time
                 else None
             )
@@ -136,6 +152,13 @@ async def run(settings: Settings) -> None:
                     settings.allowed_user_id,
                     settings.brain_api_token.get_secret_value(),
                     port=settings.brain_api_port,
+                    hub=hub,
+                    hub_config=HubWebConfig(
+                        voice_url=settings.voice_public_url,
+                        voice_token=_secret(settings.voice_token),
+                        events_token=_secret(settings.hub_events_token),
+                        pc_mac=settings.pc_mac,
+                    ),
                 )
                 await brain_api.start()
             try:
@@ -189,6 +212,10 @@ async def start_voice(settings: Settings, brain: Brain) -> "VoiceServer":
     )  # fmt: skip
     await server.start()
     return server
+
+
+def _secret(value: SecretStr | None) -> str | None:
+    return value.get_secret_value() if value else None
 
 
 def voice_link(settings: Settings) -> str | None:

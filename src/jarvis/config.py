@@ -106,6 +106,10 @@ class Settings(BaseSettings):
     brain_api_token: SecretStr | None = None
     brain_api_port: int = 8766
     brain_url: str | None = None
+    # The hub (laptop side): the PC's network card address for Wake-on-LAN, and a separate
+    # code my other projects use to post events (it can only post, nothing else).
+    pc_mac: str | None = None
+    hub_events_token: SecretStr | None = None
 
     # --- Storage / logging ---
     db_path: Path = Path("data/jarvis.db")

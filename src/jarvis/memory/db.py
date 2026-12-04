@@ -63,6 +63,26 @@ MIGRATIONS: list[str] = [
         value TEXT NOT NULL
     );
     """,
+    # v4: the hub's feed (alerts, reminders, project events) and the "at my desk" list
+    """
+    CREATE TABLE feed (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        source     TEXT NOT NULL,                -- 'JARVIS' or a project's name
+        level      TEXT NOT NULL CHECK (level IN ('info', 'alert')),
+        title      TEXT NOT NULL,
+        body       TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        seen_at    TEXT                          -- NULL until the owner has been told
+    );
+    CREATE INDEX idx_feed_unseen ON feed (seen_at, id);
+
+    CREATE TABLE desk_tasks (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        text       TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        done_at    TEXT
+    );
+    """,
 ]
 
 
@@ -238,6 +258,69 @@ class Database:
         )
         await self.conn.commit()
 
+    # --- hub feed ---
+
+    async def add_feed(
+        self, source: str, level: str, title: str, body: str, at: datetime
+    ) -> "FeedItem":
+        cur = await self.conn.execute(
+            "INSERT INTO feed (source, level, title, body, created_at) VALUES (?, ?, ?, ?, ?)",
+            (source, level, title, body, _to_utc_iso(at)),
+        )
+        await self.conn.commit()
+        assert cur.lastrowid is not None
+        return FeedItem(cur.lastrowid, source, level, title, body, at.astimezone(UTC), False)
+
+    async def recent_feed(self, limit: int = 30) -> list["FeedItem"]:
+        """Newest first."""
+        return await self._feed("ORDER BY id DESC LIMIT ?", (limit,))
+
+    async def unseen_feed(self) -> list["FeedItem"]:
+        """Not yet told to the owner, oldest first."""
+        return await self._feed("WHERE seen_at IS NULL ORDER BY id", ())
+
+    async def mark_feed_seen(self, ids: list[int], at: datetime) -> None:
+        await self.conn.executemany(
+            "UPDATE feed SET seen_at = ? WHERE id = ? AND seen_at IS NULL",
+            [(_to_utc_iso(at), i) for i in ids],
+        )
+        await self.conn.commit()
+
+    async def _feed(self, tail: str, args: tuple[object, ...]) -> list["FeedItem"]:
+        async with self.conn.execute(
+            f"SELECT id, source, level, title, body, created_at, seen_at FROM feed {tail}", args
+        ) as cur:
+            rows = await cur.fetchall()
+        return [
+            FeedItem(r[0], r[1], r[2], r[3], r[4], datetime.fromisoformat(r[5]), r[6] is not None)
+            for r in rows
+        ]
+
+    # --- desk tasks ("remind me at my desk to ...") ---
+
+    async def add_desk_task(self, text: str) -> int:
+        cur = await self.conn.execute(
+            "INSERT INTO desk_tasks (text, created_at) VALUES (?, ?)", (text, _utcnow_iso())
+        )
+        await self.conn.commit()
+        assert cur.lastrowid is not None
+        return cur.lastrowid
+
+    async def open_desk_tasks(self) -> list["DeskTask"]:
+        async with self.conn.execute(
+            "SELECT id, text FROM desk_tasks WHERE done_at IS NULL ORDER BY id"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [DeskTask(id=r[0], text=r[1]) for r in rows]
+
+    async def complete_desk_task(self, task_id: int) -> bool:
+        cur = await self.conn.execute(
+            "UPDATE desk_tasks SET done_at = ? WHERE id = ? AND done_at IS NULL",
+            (_utcnow_iso(), task_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount == 1
+
     # --- key/value state (mute-until time, last briefing date, ...) ---
 
     async def kv_get(self, key: str) -> str | None:
@@ -270,6 +353,29 @@ class Reminder:
     user_id: int
     text: str
     due_at: datetime  # timezone-aware, UTC
+
+
+@dataclass(frozen=True)
+class FeedItem:
+    id: int
+    source: str
+    level: str  # "info" | "alert"
+    title: str
+    body: str
+    created_at: datetime  # UTC
+    seen: bool
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "id": self.id, "source": self.source, "level": self.level, "title": self.title,
+            "body": self.body, "at": self.created_at.isoformat(), "seen": self.seen,
+        }  # fmt: skip
+
+
+@dataclass(frozen=True)
+class DeskTask:
+    id: int
+    text: str
 
 
 @dataclass(frozen=True)
