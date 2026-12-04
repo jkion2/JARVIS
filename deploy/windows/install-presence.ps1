@@ -1,4 +1,4 @@
-# One-time setup on the PC (normal PowerShell, not admin): JARVIS greets sir when he wakes
+# One-time setup on the PC (normal PowerShell, not admin): JARVIS greets sir on waking
 # the PC, signs in, or unlocks it after JARVIS woke it. Creates three scheduled tasks that
 # run presence.ps1 with no window, and stores the hub's address and access code in
 # %USERPROFILE%\.jarvis (readable by this Windows account only).
